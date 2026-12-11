@@ -326,6 +326,15 @@ test('Koncept Website Backend E2E, RBAC, Concurrency, Security & Stress Suite', 
     assert.equal((await fetch(`${WEB_BASE}/api/orders/${created.order.id}?k=${created.order.viewToken}`)).status, 200);
     assert.equal((await fetch(`${WEB_BASE}/api/orders/${created.order.id}`, { headers: adminHeader })).status, 200);
 
+    // 7c-2. Direct PDF invoice download endpoint + IDOR check
+    assert.equal((await fetch(`${WEB_BASE}/api/orders/${created.order.id}/invoice.pdf`)).status, 403);
+    const pdfRes = await fetch(`${WEB_BASE}/api/orders/${created.order.id}/invoice.pdf?k=${created.order.viewToken}`);
+    assert.equal(pdfRes.status, 200);
+    assert.equal(pdfRes.headers.get('content-type'), 'application/pdf');
+    assert.match(pdfRes.headers.get('content-disposition') || '', /attachment; filename="Koncept-Invoice-/);
+    const pdfBuf = Buffer.from(await pdfRes.arrayBuffer());
+    assert.equal(pdfBuf.subarray(0, 5).toString('ascii'), '%PDF-');
+
     // 7d. Upload magic-byte verification & SVG XSS sanitization
     const spoofForm = new FormData();
     spoofForm.append('file', new Blob(['#!/bin/sh\necho pwned'], { type: 'image/png' }), 'spoof.png');

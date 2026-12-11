@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import { Router } from 'express';
+import { renderInvoicePdfBuffer } from '../lib/invoicePdf.js';
 import {
   col, insert, findById, getSettings, setSettings, code, update,
   withTransaction, atomicStockDelta, runIdempotent, upsertRowDirect,
@@ -258,15 +259,35 @@ r.get('/track', rateLimit({ tier: 'track', windowMs: 10 * 60e3, max: 60 }), (req
   res.json({ order: pub });
 });
 
-r.get('/:id', optionalUser, (req, res) => {
-  const o = findById('orders', req.params.id);
-  if (!o) return res.status(404).json({ error: 'Order not found' });
+function canAccessOrder(req, o) {
   const key = s(req.query.k || req.headers['x-order-key']);
   const t = readTokenFromReq(req);
   const isAdmin = t?.role === 'admin' && !!findById('admins', t.sub);
   const isOwner = req.user && (o.userId === req.user.id || (o.address?.email && o.address.email === req.user.email));
   const hasKey = o.viewToken && key && key === o.viewToken;
-  if (o.viewToken && !isAdmin && !isOwner && !hasKey) {
+  return !o.viewToken || isAdmin || isOwner || hasKey;
+}
+
+r.get('/:id/invoice.pdf', optionalUser, async (req, res, next) => {
+  try {
+    const o = findById('orders', req.params.id);
+    if (!o) return res.status(404).json({ error: 'Order not found' });
+    if (!canAccessOrder(req, o)) return res.status(403).json({ error: 'Order access key or login required.' });
+    const pdf = await renderInvoicePdfBuffer(o, getSettings());
+    const safeNo = String(o.invoiceNo || o.number || o.id).replace(/[^a-zA-Z0-9_-]+/g, '-');
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="Koncept-Invoice-${safeNo}.pdf"`);
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.send(pdf);
+  } catch (err) {
+    next(err);
+  }
+});
+
+r.get('/:id', optionalUser, (req, res) => {
+  const o = findById('orders', req.params.id);
+  if (!o) return res.status(404).json({ error: 'Order not found' });
+  if (!canAccessOrder(req, o)) {
     return res.status(403).json({ error: 'Order access key or login required.' });
   }
   const { internalNote, idempotencyKey, ...pub } = o;
