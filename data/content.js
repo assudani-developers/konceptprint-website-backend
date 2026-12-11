@@ -1,0 +1,344 @@
+// Default storefront content: photos, home-page copy and the policy pages.
+// Everything here is only a starting point. It is copied into the database on first run
+// and from then on edited in the admin panel (Storefront and Pages).
+//
+// Photos are from Unsplash (free licence, https://unsplash.com/license) and are stored on
+// this server under /uploads/stock. Replace any of them from the admin panel.
+
+const S = (f) => `/uploads/stock/${f}.webp`;
+
+export const PRODUCT_IMAGES = {
+  'p-std-cards': [S('p-std-cards'), S('p-std-cards-2')],
+  'p-velvet-cards': [S('p-velvet-cards')],
+  'p-letterhead': [S('p-letterhead')],
+  'p-envelope': [S('p-envelope')],
+  'p-flyer': [S('p-flyer'), S('p-flyer-2')],
+  'p-brochure': [S('p-brochure'), S('p-brochure-2')],
+  'p-poster': [S('p-poster')],
+  'p-diecut': [S('p-diecut')],
+  'p-labels': [S('p-labels')],
+  'p-tshirt': [S('p-tshirt'), S('p-tshirt-2')],
+  'p-polo': [S('p-polo'), S('p-polo-2')],
+  'p-hoodie': [S('p-hoodie')],
+  'p-cap': [S('p-cap')],
+  'p-mug': [S('p-mug')],
+  'p-bottle': [S('p-bottle')],
+  'p-diary': [S('p-diary')],
+  'p-pen': [S('p-pen')],
+  'p-kit': [S('p-kit')],
+  'p-standee': [S('p-standee')],
+  'p-flex': [S('p-flex')],
+  'p-mailer': [S('p-mailer')],
+  'p-bag': [S('p-bag')],
+  'p-idcard': [S('p-idcard')],
+  'p-lanyard': [S('p-lanyard')],
+};
+
+export const CATEGORY_IMAGES = {
+  'cat-cards': S('p-std-cards'),
+  'cat-stationery': S('cat-stationery'),
+  'cat-marketing': S('cat-marketing'),
+  'cat-stickers': S('p-diecut'),
+  'cat-apparel': S('cat-apparel'),
+  'cat-drinkware': S('p-mug'),
+  'cat-gifts': S('p-kit'),
+  'cat-signs': S('p-flex'),
+  'cat-packaging': S('p-mailer'),
+  'cat-id': S('p-lanyard'),
+};
+
+export const HOME = {
+  heroTitle: 'Print that feels as good as it looks.',
+  heroText: 'Business cards, packaging, apparel and corporate gifts, printed in-house and checked by a person before anything goes to press. Order one piece or ten thousand.',
+  heroImage: S('hero-press'),
+  heroImageAlt: 'A screen-printing press laying ink on a garment',
+  heroCaption: 'Screen printing at the Koncept studio',
+  heroPrimaryLabel: 'Browse products',
+  heroPrimaryHref: '/products',
+  heroSecondaryLabel: 'Get a bulk quote',
+  heroSecondaryHref: '/business#quote',
+  categoriesTitle: 'Shop by category',
+  categoriesText: 'Every product is priced by quantity, so the more you print the less each piece costs.',
+  featuredTitle: 'Most ordered',
+  featuredText: 'The products our customers come back for.',
+  stepsTitle: 'How an order works',
+  steps: [
+    { title: 'Choose and configure', text: 'Pick a product, paper or fabric, and quantity. The price updates as you go.' },
+    { title: 'Send your artwork', text: 'Upload a print-ready file, or send a logo and a few lines and we lay it out.' },
+    { title: 'Approve the proof', text: 'A pre-press operator checks your file and sends a proof. Nothing prints until you approve it.' },
+    { title: 'Printed and delivered', text: 'We print, finish and pack in-house, then ship across India with tracking.' },
+  ],
+  studioTitle: 'A print studio, not a marketplace',
+  studioText: 'Your order is printed on our own presses by people who check colour, trim and finish by hand. When something is not right, we reprint it.',
+  studioImage: S('hero-squeegee'),
+  studioImageAlt: 'Printer pulling a squeegee across a screen',
+  studioPoints: [
+    'Free pre-press check on every file',
+    'GST invoice with your company details',
+    'Reprint or refund if we make a mistake',
+  ],
+  businessTitle: 'For companies, agencies and resellers',
+  businessText: 'One quote and one invoice for everything your brand needs: uniforms, welcome kits, event material and client gifts. Business accounts get volume prices and credit terms.',
+  businessImage: S('hero-studio'),
+  businessImageAlt: 'Printed samples and brand swatches in the studio',
+  businessHeroImage: S('hero-business'),
+  businessHeroImageAlt: 'Corporate stationery and desk essentials',
+  resellerImage: S('hero-reseller'),
+  resellerImageAlt: 'Commercial printing presses inside the production studio',
+  wholesaleImage: S('hero-wholesale'),
+  wholesaleImageAlt: 'Folded blank cotton garments ready for printing',
+  authImage: S('hero-auth'),
+  authImageAlt: 'Foil-stamped kraft packaging boxes',
+  aboutImage: S('hero-studio'),
+  aboutImageAlt: 'Print studio desk with swatches and paper samples',
+  inquiryTitle: 'Have a larger job in mind?',
+  inquiryText: 'Tell us what you need and a print specialist will call you back with options and a price, usually the same working day.',
+};
+
+export const LEGAL = {
+  legalName: 'Koncept Print',
+  grievanceName: '',
+  grievanceEmail: 'konceptprinters@gmail.com',
+  grievancePhone: '',
+  policyUpdated: '2026-12-10',
+};
+
+// Page bodies use a small, safe text format:
+//   ## Heading        - list item        **bold**        [link text](/path)
+// and placeholders filled from Settings: {{storeName}} {{legalName}} {{email}} {{phone}}
+// {{address}} {{gstin}} {{grievanceName}} {{grievanceEmail}} {{grievancePhone}} {{updated}}
+const page = (slug, title, group, summary, body) => ({ id: `pg-${slug}`, slug, title, group, summary, body: body.trim(), published: true, showInFooter: true });
+
+export const PAGES = [
+  page('about', 'About us', 'company', 'Who we are and how we work.', `
+{{storeName}} is a print studio that makes business stationery, marketing material, packaging, apparel and corporate gifts for individuals, companies and resellers across India.
+
+## What we do
+We print business cards, letterheads, flyers, brochures, posters, stickers and labels, garments, drinkware, packaging, signage and ID cards. Every file goes through a pre-press check, and you approve a proof before anything is printed.
+
+## Who we work with
+- Individuals ordering a single gift or a small run
+- Startups and companies ordering uniforms, welcome kits and event material
+- Agencies and resellers who sell print to their own clients, at trade prices
+
+## How we work
+- Clear quantity pricing on every product, with no hidden setup charges
+- A real person checks every file and sends a proof
+- GST invoices and delivery across India
+
+Write to {{email}} or call {{phone}} and we will help you plan your order.
+`),
+
+  page('privacy-policy', 'Privacy policy', 'legal', 'What personal data we collect, why, and your rights over it.', `
+This policy explains how {{legalName}} ("we", "us") collects, uses and protects your personal data when you use this website, our apps or our services. It is published under the Information Technology Act, 2000, the Information Technology (Reasonable Security Practices and Procedures and Sensitive Personal Data or Information) Rules, 2011 and the Digital Personal Data Protection Act, 2023.
+
+## Data we collect
+- **Account and contact details:** name, email address, phone number, company name and GSTIN.
+- **Order details:** delivery and billing addresses, the products you order, and the artwork, logos, text and voice notes you send us for printing.
+- **Payment details:** payments are handled by our payment partner (PhonePe). We receive the transaction reference and status. We never see or store your full card, UPI PIN or bank login details.
+- **Usage data:** pages visited, device and browser type, and approximate location from your IP address, used to keep the site secure and improve it.
+- **Messages:** what you write to us through forms, email, phone or WhatsApp.
+
+## Why we use it
+- To process, print, deliver and support your orders, and to issue GST invoices
+- To send order updates, proofs and payment receipts
+- To respond to enquiries and quotation requests
+- To prevent fraud and keep accounts secure
+- To meet legal, tax and accounting obligations
+- To send offers, only if you have agreed to receive them. You can opt out at any time.
+
+We process your data on the basis of your consent, to perform our contract with you, and to comply with law.
+
+## Your artwork
+Files you upload are used only to produce your order. We do not reuse, sell or publish your designs. Production files are kept for up to 12 months so repeat orders can be printed quickly, and then deleted. You may ask us to delete them sooner.
+
+## Who we share it with
+We share only what is needed, with:
+- Courier and logistics partners, to deliver your order
+- Payment gateways and banks, to process payments and refunds
+- Email, hosting and messaging providers that run our services for us
+- Government authorities, when required by law
+
+We do not sell your personal data.
+
+## How long we keep it
+Order and invoice records are kept for at least 8 years as required by Indian tax law. Account data is kept while your account is active. Other data is deleted when it is no longer needed.
+
+## Your rights
+You may ask to access, correct or erase your personal data, withdraw consent, or nominate another person to exercise these rights. Write to {{grievanceEmail}}. We will reply within 30 days. If you are not satisfied, you may complain to the Data Protection Board of India.
+
+## Security
+We use encrypted connections (HTTPS), hashed passwords, access controls and regular backups. No system is completely secure, so please keep your password private and tell us at once if you suspect misuse.
+
+## Cookies
+We use a small number of cookies and local storage to keep you signed in, remember your cart and understand site usage. See our [cookie policy](/policies/cookie-policy).
+
+## Children
+Our services are not meant for children under 18. We do not knowingly collect their data.
+
+## Changes
+We may update this policy. The date at the top shows when it last changed.
+
+## Contact
+Grievance officer: {{grievanceName}}, {{grievanceEmail}}, {{grievancePhone}}. Address: {{address}}.
+`),
+
+  page('terms-and-conditions', 'Terms and conditions', 'legal', 'The rules for using this website and buying from us.', `
+These terms apply to every order placed with {{legalName}} through this website, our apps, WhatsApp, email or in person. By placing an order you agree to them.
+
+## About us
+{{legalName}}, {{address}}. GSTIN: {{gstin}}. Email: {{email}}. Phone: {{phone}}.
+
+## Accounts
+You are responsible for the accuracy of the details you give us and for keeping your password private. Business and reseller accounts are approved at our discretion, and trade prices may be withdrawn if an account is misused.
+
+## Prices and payment
+- Prices are in Indian rupees. Product prices exclude GST unless shown otherwise. GST is added at checkout.
+- Prices depend on quantity and options. The price confirmed at checkout is the price you pay.
+- We may correct obvious pricing errors. If we do, we will contact you before printing and you may cancel for a full refund.
+- Payment is taken online through our payment partner, by UPI or bank transfer, or as cash on delivery where offered. Some orders need full or part payment before printing starts.
+
+## Artwork and proofs
+- You confirm that you own, or have permission to use, every logo, image, font and text you send us. See our [artwork and intellectual property policy](/policies/artwork-ip-policy).
+- We check files for print problems, but we are not responsible for spelling, grammar, layout or content errors that you approve on the proof.
+- Colours on screen differ from colours on paper and fabric. Small variations in colour, cut position and finish between runs are normal in printing and are not defects.
+- Quantities may vary by up to 3% on large print runs.
+
+## Production and delivery
+Production starts after artwork approval and payment (where required). Turnaround times are estimates, in working days. Delivery is covered in our [shipping policy](/policies/shipping-policy).
+
+## Cancellations, returns and refunds
+Custom-printed products are made to order. Our [refund and cancellation policy](/policies/refund-cancellation-policy) explains when you can cancel and how we handle misprints or damage.
+
+## Liability
+Our total liability for any order is limited to the amount you paid for that order. We are not liable for indirect losses such as lost profit or missed events, or for delays caused by events beyond our control (natural disasters, strikes, courier disruptions, government action).
+
+## Use of this website
+Do not misuse the site, attempt to access other accounts, or upload unlawful content. Content on this site is our property or used with permission.
+
+## Governing law
+These terms are governed by the laws of India. Courts at our registered place of business have jurisdiction.
+
+## Contact and grievances
+See our [grievance redressal policy](/policies/grievance-redressal).
+`),
+
+  page('refund-cancellation-policy', 'Refund and cancellation policy', 'legal', 'When you can cancel, and how we fix printing errors.', `
+Because almost everything we make is printed to your design, these rules are different from a normal shop. Please read them before ordering.
+
+## Cancelling an order
+- **Before you approve the proof:** cancel at any time for a full refund.
+- **After proof approval, before printing:** cancel for a refund minus any design or plate charges already incurred.
+- **Once printing has started:** the order cannot be cancelled.
+- **Blank (unprinted) wholesale stock:** cancel any time before dispatch for a full refund.
+
+To cancel, write to {{email}} or call {{phone}} with your order number.
+
+## Misprints, damage and wrong items
+If your order arrives damaged, misprinted by us, or different from the approved proof, tell us within 7 days of delivery with your order number and clear photos of the problem and the packaging. We will reprint the affected items free of charge, or refund them if you prefer.
+
+## What we cannot accept
+- Errors in content you approved on the proof (spelling, numbers, layout)
+- Small colour differences between screen and print, or between print runs
+- Change of mind on custom-printed products
+- Products that have been used or washed incorrectly
+
+## Blank wholesale returns
+Unused blank products in their original packaging may be returned within 7 days of delivery. Return shipping is paid by the customer unless the item is defective.
+
+## How refunds are paid
+Approved refunds are made to the original payment method within 5 to 7 working days. Cash on delivery orders are refunded by UPI or bank transfer. Any cash on delivery fee is not refundable.
+`),
+
+  page('shipping-policy', 'Shipping and delivery policy', 'legal', 'Where we ship, how long it takes and what it costs.', `
+## Where we ship
+We deliver to serviceable pin codes across India through trusted courier partners. We do not ship outside India at present.
+
+## When your order ships
+Production starts after you approve the proof and, where required, make payment. Each product page shows its usual production time in working days. Blank wholesale stock usually ships in 1 to 2 working days.
+
+## Delivery time
+After dispatch, delivery usually takes 2 to 3 working days within our home state and 4 to 7 working days elsewhere. Remote areas can take longer.
+
+## Charges
+Shipping charges, and the order value above which shipping is free, are shown in the cart before you pay. Large or heavy orders such as signage may carry an extra freight charge, which we confirm before printing.
+
+## Tracking
+You get a tracking link by email or WhatsApp when your order is dispatched. You can also [track your order](/track) on this site.
+
+## Problems on delivery
+Please check the package before accepting it. If the box is damaged or open, note it on the delivery receipt and send us photos within 48 hours. If a parcel is lost in transit, we reprint and resend it at no cost.
+
+## Wrong address
+Check your delivery address at checkout. If an order is returned because the address was wrong or nobody was available, the reshipping cost is payable by the customer.
+`),
+
+  page('cookie-policy', 'Cookie policy', 'legal', 'The small files this site stores on your device.', `
+This site uses cookies and similar storage on your device.
+
+## What we use
+- **Essential:** to keep you signed in, remember your cart and keep checkout secure. The site does not work properly without these.
+- **Preferences:** to remember choices such as a logo you are previewing. These stay in your browser.
+- **Analytics:** to count visits and see which pages are used, so we can improve the site. This information is not used to identify you.
+
+We do not use advertising cookies or sell browsing data.
+
+## Managing cookies
+You can clear or block cookies in your browser settings. Blocking essential cookies will sign you out and empty your cart.
+
+## Questions
+Write to {{email}}.
+`),
+
+  page('disclaimer', 'Disclaimer', 'legal', 'Limits on the information shown on this site.', `
+Product photos on this site show typical results and may include props or styling that are not part of the product. Printed colours, textures and finishes will differ slightly from what you see on screen.
+
+Live previews and mock-ups are a guide to placement only. The approved proof is the final reference for your order.
+
+Prices, offers and delivery estimates can change without notice. The price confirmed at checkout applies to your order.
+
+Links to other websites are provided for convenience. We are not responsible for their content.
+`),
+
+  page('artwork-ip-policy', 'Artwork and intellectual property policy', 'legal', 'Who owns the designs, and what we will not print.', `
+## Your designs stay yours
+You keep all rights in the artwork, logos and text you send us. We use them only to produce your order, and we never sell or publish them without your written permission.
+
+## Your responsibility
+By uploading or sending artwork, you confirm that you own it or have permission to reproduce it. You agree to compensate us for any claim that arises from printing material you supplied.
+
+## What we will not print
+We may refuse or cancel an order, with a full refund, if the content:
+- Uses trademarks, characters or copyrighted work without permission
+- Is defamatory, obscene, hateful or promotes violence
+- Breaks any Indian law
+
+## Designs we create for you
+When our designers create artwork for your order, you may use it freely once the order is paid. Editable source files can be supplied on request and may carry a fee.
+
+## Reporting misuse
+If you believe something we printed uses your intellectual property without permission, write to {{grievanceEmail}} with details and we will investigate.
+`),
+
+  page('grievance-redressal', 'Grievance redressal', 'legal', 'How to raise a complaint and who handles it.', `
+In line with the Consumer Protection (E-Commerce) Rules, 2020 and the Information Technology Rules, we have appointed a grievance officer.
+
+## Grievance officer
+- Name: {{grievanceName}}
+- Email: {{grievanceEmail}}
+- Phone: {{grievancePhone}}
+- Address: {{address}}
+
+## How to raise a complaint
+Email the grievance officer with your name, phone number, order number (if any) and a description of the problem. Attach photos where relevant.
+
+## What happens next
+- We acknowledge your complaint within 48 hours.
+- We resolve it within one month of receiving it, and usually much sooner.
+
+## Seller details
+{{legalName}}, {{address}}. GSTIN: {{gstin}}.
+
+If you are not satisfied with our response, you may approach the National Consumer Helpline (1915 or consumerhelpline.gov.in) or the consumer commission with jurisdiction.
+`),
+];

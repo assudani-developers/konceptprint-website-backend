@@ -1,0 +1,276 @@
+import { Router } from 'express';
+import {
+  col, insert, findById, getSettings, setSettings, code, update,
+  withTransaction, atomicStockDelta, runIdempotent, upsertRowDirect,
+} from '../lib/db.js';
+import { optionalUser, requireUser } from '../lib/auth.js';
+import { buildQuote, financialYear } from '../lib/commerce.js';
+import { adjustStock } from '../lib/stock.js';
+import { sendMail } from '../lib/mailer.js';
+import { rateLimit } from '../lib/rateLimit.js';
+import { round2 } from '../lib/pricing.js';
+import { emitRealtime } from '../lib/infra/realtime.js';
+import { enqueueJob } from '../lib/infra/redisClient.js';
+
+const r = Router();
+const s = (v) => (typeof v === 'string' ? v.trim() : '');
+
+export const ORDER_STATUSES = ['placed', 'confirmed', 'designing', 'printing', 'shipped', 'delivered', 'cancelled', 'returned'];
+export const PAY_METHODS = ['phonepe', 'upi', 'cod', 'credit', 'bank', 'cash'];
+
+const cleanAddress = (address = {}) => ({
+  name: s(address.name), phone: s(address.phone), email: s(address.email).toLowerCase(),
+  line1: s(address.line1), line2: s(address.line2), city: s(address.city), state: s(address.state), pincode: s(address.pincode),
+});
+
+function nextInvoiceNo() {
+  const st = getSettings();
+  const fy = financialYear();
+  const seq = { ...(st.invoiceSeq || {}) };
+  seq[fy] = (seq[fy] || 0) + 1;
+  setSettings({ invoiceSeq: seq });
+  return `${st.invoicePrefix || 'KP'}/${fy}/${String(seq[fy]).padStart(4, '0')}`;
+}
+
+function validateOrderInput(body, user, allowAnyMethod) {
+  const addr = cleanAddress(body.address);
+  for (const k of ['name', 'phone', 'email', 'line1', 'city', 'state', 'pincode']) {
+    if (!addr[k]) return { error: `Please fill in ${k === 'line1' ? 'address' : k}.` };
+  }
+  if (!/^\d{6}$/.test(addr.pincode)) return { error: 'Please enter a valid 6-digit pincode.' };
+  if (!/^[+\d\s-]{10,15}$/.test(addr.phone)) return { error: 'Please enter a valid phone number.' };
+  if (!/^\S+@\S+\.\S+$/.test(addr.email)) return { error: 'Please enter a valid email.' };
+
+  if (!Array.isArray(body.items) || !body.items.length || body.items.length > 50) {
+    return { error: 'Your cart must have between 1 and 50 line items.' };
+  }
+  for (const it of body.items) {
+    const qty = Number(it.qty);
+    if (!Number.isFinite(qty) || qty < 1 || qty > 1000000) {
+      return { error: 'Invalid item quantity.' };
+    }
+  }
+
+  const method = PAY_METHODS.includes(body.paymentMethod) ? body.paymentMethod : 'cod';
+  const q = buildQuote({ items: body.items, user, email: addr.email, couponCode: body.couponCode, paymentMethod: method, state: addr.state });
+  if (q.error) return { error: q.error };
+  if (body.couponCode && q.couponError) return { error: q.couponError };
+  if (!allowAnyMethod) {
+    if (method === 'phonepe' && !q.payment.phonepe.enabled) return { error: 'Online payment is not available right now. Please choose another option.' };
+    if (method === 'cod' && !q.payment.cod.enabled) return { error: q.payment.cod.reason || 'Cash on delivery is not available for this order.' };
+    if (method === 'credit' && !q.payment.credit.enabled) return { error: 'Pay-later is not enabled for your account.' };
+    if (method === 'upi' && !q.payment.upi.enabled) return { error: 'Please choose another payment option.' };
+    if (['bank', 'cash'].includes(method)) return { error: 'Please choose another payment option.' };
+  }
+  return { addr, method, q };
+}
+
+export async function createOrderAtomic(body, user, { by = 'customer', allowAnyMethod = false, idempotencyKey = '' } = {}) {
+  const checked = validateOrderInput(body, user, allowAnyMethod);
+  if (checked.error) return { statusCode: 400, body: { error: checked.error } };
+  const { addr, method, q } = checked;
+  const key = s(idempotencyKey || body.idempotencyKey).slice(0, 128);
+
+  const execCreate = async () => {
+    const settings = getSettings();
+    const isOrg = ['business', 'reseller'].includes(user?.accountType);
+    const advance = method === 'cod' && q.payment.cod.advancePct ? Math.round((q.totals.total * q.payment.cod.advancePct) / 100) : 0;
+    const now = new Date().toISOString();
+
+    const orderDoc = {
+      number: code('KP'),
+      invoiceNo: nextInvoiceNo(),
+      idempotencyKey: key || undefined,
+      cartId: s(body.cartId).slice(0, 64) || undefined,
+      userId: user?.id || null,
+      customerType: user?.accountType || 'guest',
+      company: isOrg ? user.company || s(body.company) : s(body.company),
+      gstin: (isOrg && user.gstin ? user.gstin : s(body.gstin)).toUpperCase(),
+      items: q.lines,
+      address: addr,
+      notes: s(body.notes).slice(0, 1000),
+      couponCode: q.coupon?.code || null,
+      ...q.totals,
+      shippingZone: q.shippingZone.name,
+      paymentMethod: method,
+      paymentStatus: 'pending',
+      amountPaid: 0,
+      amountDue: q.totals.total,
+      advanceDue: advance,
+      creditDueAt: method === 'credit' ? new Date(Date.now() + q.payment.credit.days * 864e5).toISOString() : null,
+      status: 'placed',
+      source: s(body.source).slice(0, 20) || 'web',
+      createdBy: by,
+      timeline: [{ status: 'placed', at: now, note: by === 'customer' ? 'Order placed' : `Order created by ${by}` }],
+    };
+
+    try {
+      await withTransaction(async (client) => {
+        await atomicStockDelta(client, q.lines);
+      });
+    } catch (err) {
+      return { statusCode: err.status || 409, body: { error: err.message } };
+    }
+
+    const order = insert('orders', orderDoc);
+    await upsertRowDirect('orders', order).catch(() => {});
+
+    for (const l of q.lines) {
+      const p = findById('products', l.productId);
+      if (p?.trackStock) {
+        const mv = insert('stockMoves', {
+          productId: p.id, productName: p.name, sku: p.sku || '',
+          change: -l.qty, before: Number(p.stock) + l.qty, after: Number(p.stock),
+          reason: 'Order', note: '', ref: order.number, by,
+        });
+        await upsertRowDirect('stockMoves', mv).catch(() => {});
+      }
+    }
+
+    if (order.cartId) {
+      const c = findById('carts', order.cartId);
+      if (c) update('carts', c.id, { orderId: order.id, convertedAt: now });
+    }
+
+    emitRealtime('admins', 'order:created', { id: order.id, number: order.number, total: order.total, status: order.status });
+    emitRealtime('admins', 'stock:changed', { orderId: order.id });
+
+    const list = q.lines.map((l) => `• ${l.name}${l.mode === 'blank' ? ' (blank)' : ''} × ${l.qty} — ₹${l.total}`).join('\n');
+    const payLine = method === 'phonepe' ? 'Complete the online payment to confirm your order.'
+      : method === 'cod' ? (advance ? `Pay an advance of ₹${advance} online to confirm; the rest on delivery.` : 'Pay on delivery.')
+        : method === 'credit' ? 'Payment on your account terms.' : "We'll share a UPI link after you approve the design proof.";
+
+    enqueueJob('mail', {
+      to: addr.email,
+      subject: `Order ${order.number} received — ${settings.storeName || 'Koncept Print'}`,
+      text: `Hi ${addr.name},\n\nThanks for your order!\n\n${list}\n\nTotal: ₹${order.total}\n${payLine}\n\nWe'll share a design proof before printing.\nTrack it here: ${process.env.STORE_URL || ''}/order/${order.id}`,
+    });
+    enqueueJob('mail', {
+      to: settings.email,
+      subject: `New order ${order.number} — ₹${order.total} (${method.toUpperCase()})`,
+      text: `${addr.name} (${addr.phone}, ${addr.city})\n${list}`,
+    });
+
+    return { statusCode: 200, body: { order } };
+  };
+
+  if (key) {
+    return runIdempotent({
+      key,
+      scope: 'orders:create',
+      payload: { items: body.items, address: addr, couponCode: body.couponCode || '', paymentMethod: method },
+      fn: execCreate,
+    });
+  }
+  return execCreate();
+}
+
+// Legacy synchronous wrapper kept for admin manual orders
+export function createOrder(body, user, opts = {}) {
+  const checked = validateOrderInput(body, user, !!opts.allowAnyMethod);
+  if (checked.error) return { error: checked.error };
+  const { addr, method, q } = checked;
+  const key = s(body.idempotencyKey).slice(0, 64);
+  if (key) {
+    const dup = col('orders').find((o) => o.idempotencyKey === key);
+    if (dup) return { order: dup, duplicate: true };
+  }
+  const settings = getSettings();
+  const isOrg = ['business', 'reseller'].includes(user?.accountType);
+  const advance = method === 'cod' && q.payment.cod.advancePct ? Math.round((q.totals.total * q.payment.cod.advancePct) / 100) : 0;
+  const now = new Date().toISOString();
+  const order = insert('orders', {
+    number: code('KP'), invoiceNo: nextInvoiceNo(), idempotencyKey: key || undefined,
+    cartId: s(body.cartId).slice(0, 64) || undefined, userId: user?.id || null,
+    customerType: user?.accountType || 'guest', company: isOrg ? user.company || s(body.company) : s(body.company),
+    gstin: (isOrg && user.gstin ? user.gstin : s(body.gstin)).toUpperCase(),
+    items: q.lines, address: addr, notes: s(body.notes).slice(0, 1000), couponCode: q.coupon?.code || null,
+    ...q.totals, shippingZone: q.shippingZone.name, paymentMethod: method, paymentStatus: 'pending',
+    amountPaid: 0, amountDue: q.totals.total, advanceDue: advance,
+    creditDueAt: method === 'credit' ? new Date(Date.now() + q.payment.credit.days * 864e5).toISOString() : null,
+    status: 'placed', source: s(body.source).slice(0, 20) || 'web', createdBy: opts.by || 'customer',
+    timeline: [{ status: 'placed', at: now, note: opts.by === 'admin' ? 'Order created by admin' : 'Order placed' }],
+  });
+  for (const l of q.lines) {
+    const p = findById('products', l.productId);
+    if (p?.trackStock) adjustStock(p.id, -l.qty, 'Order', { ref: order.number });
+  }
+  emitRealtime('admins', 'order:created', { id: order.id, number: order.number, total: order.total, status: order.status });
+  return { order };
+}
+
+function checkRetailAccess(user) {
+  const settings = getSettings();
+  if (settings.retailEnabled === false && !['business', 'reseller'].includes(user?.accountType)) {
+    return 'Direct retail checkout is currently paused. Order via a Business or Reseller account, or request a bulk quote.';
+  }
+  return null;
+}
+
+r.post('/quote', optionalUser, rateLimit({ tier: 'quote', windowMs: 60e3, max: 120 }), (req, res) => {
+  const blocked = checkRetailAccess(req.user);
+  if (blocked) return res.status(403).json({ error: blocked });
+  const q = buildQuote({
+    items: req.body.items, user: req.user, email: s(req.body.email).toLowerCase(), couponCode: req.body.couponCode,
+    paymentMethod: req.body.paymentMethod, state: req.body.state,
+  });
+  if (q.error) return res.status(400).json({ error: q.error });
+  res.json({ ...q, lines: q.lines.map(({ productId, mode, qty, unit, total, gstRate }) => ({ productId, mode, qty, unit, total, gstRate })) });
+});
+
+r.post('/', optionalUser, rateLimit({ tier: 'order', windowMs: 10 * 60e3, max: 40 }), async (req, res, next) => {
+  try {
+    const blocked = checkRetailAccess(req.user);
+    if (blocked) return res.status(403).json({ error: blocked });
+    const headerKey = req.headers['idempotency-key'] ? String(req.headers['idempotency-key']) : '';
+    const result = await createOrderAtomic(req.body, req.user, { idempotencyKey: headerKey });
+    return res.status(result.statusCode || 200).json(result.body);
+  } catch (err) {
+    next(err);
+  }
+});
+
+r.get('/mine', requireUser, (req, res) => {
+  res.json(col('orders').filter((o) => o.userId === req.user.id || o.address?.email === req.user.email));
+});
+
+r.get('/track', rateLimit({ tier: 'track', windowMs: 10 * 60e3, max: 60 }), (req, res) => {
+  const number = s(req.query.number).toUpperCase();
+  const contact = s(req.query.contact).toLowerCase().replace(/\s/g, '');
+  const o = col('orders').find((x) => x.number === number);
+  const ok = o && (o.address.email === contact || o.address.phone.replace(/\D/g, '').endsWith(contact.replace(/\D/g, '').slice(-10)));
+  if (!ok || (contact.replace(/\D/g, '').length < 10 && !contact.includes('@'))) return res.status(404).json({ error: 'No order found with those details.' });
+  const { internalNote, idempotencyKey, ...pub } = o;
+  res.json({ order: pub });
+});
+
+r.get('/:id', (req, res) => {
+  const o = findById('orders', req.params.id);
+  if (!o) return res.status(404).json({ error: 'Order not found' });
+  const { internalNote, idempotencyKey, ...pub } = o;
+  res.json({ order: pub });
+});
+
+r.post('/:id/cancel', requireUser, (req, res) => {
+  const o = findById('orders', req.params.id);
+  if (!o || o.userId !== req.user.id) return res.status(404).json({ error: 'Order not found' });
+  if (!['placed', 'confirmed'].includes(o.status)) return res.status(400).json({ error: 'This order is already in production and can’t be cancelled online. Please call us.' });
+  restoreStock(o);
+  const note = o.amountPaid > 0 ? `Cancelled by customer · refund of ₹${round2(o.amountPaid - (o.amountRefunded || 0))} due` : 'Cancelled by customer';
+  const out = update('orders', o.id, { status: 'cancelled', refundDue: o.amountPaid > 0, timeline: [...o.timeline, { status: 'cancelled', at: new Date().toISOString(), note }] });
+  emitRealtime(`order:${o.id}`, 'order:updated', { id: o.id, status: 'cancelled', timeline: out.timeline });
+  emitRealtime('admins', 'order:updated', { id: o.id, status: 'cancelled' });
+  sendMail({ to: getSettings().email, subject: `Order ${o.number} cancelled by customer`, text: note });
+  res.json({ order: out });
+});
+
+export function restoreStock(o) {
+  if (o.stockRestored) return;
+  for (const l of o.items) {
+    const p = findById('products', l.productId);
+    if (p?.trackStock) adjustStock(p.id, l.qty, 'Order cancelled', { ref: o.number });
+  }
+  o.stockRestored = true;
+}
+
+export default r;

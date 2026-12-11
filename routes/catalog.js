@@ -1,0 +1,266 @@
+import { Router } from 'express';
+import { col, getSettings, insert, findById, update } from '../lib/db.js';
+import { optionalUser, requireUser } from '../lib/auth.js';
+import { unitPrice, priceView, round2 } from '../lib/pricing.js';
+import { findCoupon, checkCoupon, priceLines } from '../lib/commerce.js';
+import { rateLimit } from '../lib/rateLimit.js';
+import { sendMail } from '../lib/mailer.js';
+import { cacheGet, cacheSet } from '../lib/infra/redisClient.js';
+
+const r = Router();
+r.use(optionalUser);
+
+export function ratingFor(productId) {
+  const rs = col('reviews').filter((x) => x.productId === productId && x.status === 'approved');
+  return { rating: rs.length ? Math.round((rs.reduce((a, x) => a + x.rating, 0) / rs.length) * 10) / 10 : 0, reviews: rs.length };
+}
+
+// Product as the current visitor should see it (reseller prices, rating, stock state).
+export const withMeta = (p, user) => {
+  const settings = getSettings();
+  const view = priceView(p, user, settings);
+  const priced = { ...p, ...view };
+  const sorted = [...view.tiers].sort((a, b) => a.min - b.min);
+  const { resellerTiers, ...pub } = priced;
+  const blankSorted = [...(view.blankTiers || [])].sort((a, b) => a.min - b.min);
+  const blank = blankSorted.length
+    ? { blankMinQty: blankSorted[0].min, blankFrom: unitPrice(priced, blankSorted.at(-1).min, {}, 'blank'), blankStartingAt: unitPrice(priced, blankSorted[0].min, {}, 'blank') }
+    : {};
+  const cat = col('categories').find((c) => c.id === p.categoryId);
+  return {
+    ...pub,
+    ...ratingFor(p.id),
+    category: cat ? { id: cat.id, slug: cat.slug, name: cat.name } : null,
+    startingAt: unitPrice(priced, sorted[0]?.min || 1),
+    lowestUnit: unitPrice(priced, sorted.at(-1)?.min || 1),
+    retailLowestUnit: view.retailTiers ? unitPrice(p, [...p.tiers].sort((a, b) => b.min - a.min)[0]?.min || 1) : undefined,
+    minQty: sorted[0]?.min || 1,
+    inStock: !p.trackStock || p.stock >= (sorted[0]?.min || 1),
+    stock: p.trackStock ? p.stock : null,
+    blankEnabled: !!blankSorted.length,
+    ...blank,
+  };
+};
+
+r.get('/settings', async (_req, res) => {
+  const cached = await cacheGet('api:settings');
+  if (cached) return res.json(cached);
+  const s = getSettings();
+  const keys = ['storeName', 'tagline', 'phone', 'whatsapp', 'email', 'address', 'gstRate', 'freeShippingAbove', 'shippingFee', 'businessDiscount', 'resellerDiscount', 'bulkQuoteMin', 'retailEnabled', 'announcement', 'announcementCode', 'instagram', 'facebook', 'linkedin', 'gstin', 'heroWords', 'stats', 'testimonials', 'upiId', 'bankDetails', 'storeState', 'codEnabled', 'codFee', 'codMaxOrder', 'shippingZones', 'prepaidDiscountPct', 'home', 'legalName', 'grievanceName', 'grievanceEmail', 'grievancePhone', 'policyUpdated'];
+  const out = Object.fromEntries(keys.map((k) => [k, s[k]]));
+  await cacheSet('api:settings', out, 60);
+  res.json(out);
+});
+
+r.get('/categories', async (_req, res) => {
+  const cached = await cacheGet('api:categories');
+  if (cached) return res.json(cached);
+  const products = col('products').filter((p) => p.active);
+  const out = col('categories').filter((c) => c.active).sort((a, b) => a.order - b.order)
+    .map((c) => ({ ...c, count: products.filter((p) => p.categoryId === c.id).length }));
+  await cacheSet('api:categories', out, 60);
+  res.json(out);
+});
+
+r.get('/products', async (req, res) => {
+  const cacheKey = !req.user ? `api:products:${JSON.stringify(req.query)}` : '';
+  if (cacheKey) {
+    const cached = await cacheGet(cacheKey);
+    if (cached) return res.json(cached);
+  }
+  const { category, q, featured, corporate, sort, ids } = req.query;
+  let list = col('products').filter((p) => p.active);
+  if (category) {
+    const cat = col('categories').find((c) => c.slug === category || c.id === category);
+    list = list.filter((p) => p.categoryId === cat?.id);
+  }
+  if (ids) {
+    const set = new Set(String(ids).split(','));
+    list = list.filter((p) => set.has(p.id));
+  }
+  if (req.query.blank === '1') list = list.filter((p) => p.blankEnabled && p.blankTiers?.length);
+  if (featured === '1') list = list.filter((p) => p.featured);
+  if (corporate === '1') list = list.filter((p) => p.corporate);
+  if (q) {
+    const terms = String(q).toLowerCase().split(/\s+/).filter(Boolean);
+    list = list.filter((p) => {
+      const hay = [p.name, p.short, p.description, p.sku, col('categories').find((c) => c.id === p.categoryId)?.name].join(' ').toLowerCase();
+      return terms.every((t) => hay.includes(t) || hay.includes(t.replace(/s$/, '')));
+    });
+  }
+  const out = list.map((p) => withMeta(p, req.user));
+  if (sort === 'price-asc') out.sort((a, b) => a.lowestUnit - b.lowestUnit);
+  if (sort === 'price-desc') out.sort((a, b) => b.lowestUnit - a.lowestUnit);
+  if (sort === 'popular') out.sort((a, b) => b.reviews - a.reviews || Number(b.featured) - Number(a.featured));
+  if (sort === 'new') out.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+  if (cacheKey) await cacheSet(cacheKey, out, 60);
+  res.json(out);
+});
+
+r.get('/products/:slug', (req, res) => {
+  const p = col('products').find((x) => (x.slug === req.params.slug || x.id === req.params.slug) && x.active);
+  if (!p) return res.status(404).json({ error: 'Product not found' });
+  const related = col('products').filter((x) => x.active && x.categoryId === p.categoryId && x.id !== p.id).slice(0, 4);
+  const fill = related.length < 4 ? col('products').filter((x) => x.active && x.featured && x.id !== p.id && !related.includes(x)).slice(0, 4 - related.length) : [];
+  const reviews = col('reviews').filter((x) => x.productId === p.id && x.status === 'approved').slice(0, 30)
+    .map(({ id, name, rating, title, text, verified, createdAt }) => ({ id, name, rating, title, text, verified, createdAt }));
+  res.json({ product: withMeta(p, req.user), related: [...related, ...fill].map((x) => withMeta(x, req.user)), reviews });
+});
+
+r.post('/products/:id/reviews', requireUser, rateLimit({ windowMs: 60 * 60e3, max: 10 }), (req, res) => {
+  const p = findById('products', req.params.id);
+  if (!p) return res.status(404).json({ error: 'Product not found' });
+  const rating = Math.round(Number(req.body.rating));
+  const text = String(req.body.text || '').trim().slice(0, 1500);
+  if (!(rating >= 1 && rating <= 5) || text.length < 5) return res.status(400).json({ error: 'Please add a star rating and a few words.' });
+  const verified = col('orders').some((o) => (o.userId === req.user.id || o.address.email === req.user.email) && o.status !== 'cancelled' && o.items.some((i) => i.productId === p.id));
+  const existing = col('reviews').find((x) => x.productId === p.id && x.userId === req.user.id);
+  const status = getSettings().autoApproveReviews ? 'approved' : 'pending';
+  const data = { productId: p.id, productName: p.name, userId: req.user.id, name: req.user.name, rating, title: String(req.body.title || '').trim().slice(0, 120), text, verified, status };
+  const review = existing ? update('reviews', existing.id, data) : insert('reviews', data);
+  res.json({ review, message: status === 'approved' ? 'Thanks! Your review is live.' : 'Thanks! Your review will appear after a quick check.' });
+});
+
+r.get('/reviews', (_req, res) => {
+  const list = col('reviews').filter((x) => x.status === 'approved').slice(0, 40)
+    .map(({ id, productId, productName, name, role, rating, title, text, verified, createdAt }) => ({
+      id, productId, productName: productName || 'Koncept Print Studio', name, role, rating, title, text, verified, createdAt,
+    }));
+  const count = list.length;
+  const average = count ? Math.round((list.reduce((a, x) => a + x.rating, 0) / count) * 10) / 10 : 0;
+  res.json({ reviews: list, count, average });
+});
+
+r.post('/reviews', rateLimit({ windowMs: 60 * 60e3, max: 12 }), (req, res) => {
+  const rating = Math.round(Number(req.body.rating));
+  const text = String(req.body.text || '').trim().slice(0, 1500);
+  const name = req.user?.name || String(req.body.name || '').trim().slice(0, 80);
+  if (!name) return res.status(400).json({ error: 'Please add your name.' });
+  if (!(rating >= 1 && rating <= 5) || text.length < 5) return res.status(400).json({ error: 'Please select a star rating and write a short review.' });
+  const prod = req.body.productId ? findById('products', req.body.productId) : null;
+  const verified = !!(req.user && col('orders').some((o) => (o.userId === req.user.id || o.address?.email === req.user.email) && o.status !== 'cancelled' && (!prod || o.items.some((i) => i.productId === prod.id))));
+  const status = getSettings().autoApproveReviews ? 'approved' : 'pending';
+  const review = insert('reviews', {
+    productId: prod?.id || null,
+    productName: prod?.name || 'Koncept Print Studio',
+    userId: req.user?.id || null,
+    name,
+    role: String(req.body.role || req.user?.company || '').trim().slice(0, 80),
+    rating,
+    title: String(req.body.title || '').trim().slice(0, 120),
+    text,
+    verified,
+    status,
+  });
+  res.json({ review, message: status === 'approved' ? 'Thanks! Your review is now live.' : 'Thanks! Your review was submitted for approval.' });
+});
+
+r.post('/coupons/validate', rateLimit({ windowMs: 10 * 60e3, max: 60 }), (req, res) => {
+  const c = findCoupon(req.body.code);
+  const priced = Array.isArray(req.body.items) && req.body.items.length ? priceLines(req.body.items, req.user) : { lines: [] };
+  const lines = priced.lines || [];
+  const subtotal = lines.length ? round2(lines.reduce((a, l) => a + l.total, 0)) : Number(req.body.subtotal) || 0;
+  const chk = checkCoupon(c, { user: req.user, email: String(req.body.email || '').toLowerCase(), lines: lines.length ? lines : [{ total: subtotal }], subtotal });
+  if (chk.error) return res.status(400).json({ error: chk.error });
+  res.json({ code: c.code, type: c.type, value: c.value, minOrder: c.minOrder, maxDiscount: c.maxDiscount || null, description: c.description || '' });
+});
+
+// ---------- Abandoned-cart capture ----------
+// The storefront saves the cart (and the contact details once typed at checkout) so the
+// store can follow up on checkouts that were not completed.
+r.put('/carts/:id', rateLimit({ windowMs: 10 * 60e3, max: 120 }), (req, res) => {
+  const id = String(req.params.id).replace(/[^\w-]/g, '').slice(0, 64);
+  if (id.length < 8) return res.status(400).json({ error: 'Bad cart id' });
+  const items = (Array.isArray(req.body.items) ? req.body.items : []).slice(0, 50).map((i) => ({
+    productId: String(i.productId || ''), qty: Math.max(1, Math.floor(Number(i.qty) || 1)), mode: i.mode === 'blank' ? 'blank' : 'print',
+    selections: i.selections && typeof i.selections === 'object' ? i.selections : {}, sizes: i.sizes || null,
+  }));
+  const s = (v, n = 120) => String(v || '').trim().slice(0, n);
+  const priced = items.length ? priceLines(items, req.user) : { lines: [] };
+  const subtotal = priced.lines ? round2(priced.lines.reduce((a, l) => a + l.total, 0)) : 0;
+  const existing = findById('carts', id);
+  if (existing?.orderId) return res.json({ ok: true });
+  const data = {
+    items, subtotal, itemCount: items.length, userId: req.user?.id || existing?.userId || null,
+    email: s(req.body.email).toLowerCase() || existing?.email || req.user?.email || '',
+    phone: s(req.body.phone) || existing?.phone || req.user?.phone || '',
+    name: s(req.body.name) || existing?.name || req.user?.name || '',
+    stage: req.body.stage === 'checkout' ? 'checkout' : existing?.stage || 'cart',
+  };
+  existing ? update('carts', id, data) : insert('carts', { id, ...data });
+  res.json({ ok: true });
+});
+r.get('/carts/:id', (req, res) => {
+  const c = findById('carts', String(req.params.id));
+  if (!c) return res.status(404).json({ error: 'Cart not found' });
+  res.json({ items: c.items });
+});
+
+// ---------- First-party visit analytics (no cookies, no third parties) ----------
+const today = () => new Date(Date.now() + 5.5 * 36e5).toISOString().slice(0, 10); // IST day
+r.post('/track', rateLimit({ windowMs: 60e3, max: 120 }), (req, res) => {
+  const b = req.body || {};
+  const day = today();
+  let d = findById('traffic', day);
+  if (!d) d = insert('traffic', { id: day, sessions: 0, pageviews: 0, productViews: {}, addToCart: 0, checkouts: 0, sources: {}, devices: {}, pages: {} });
+  const type = ['view', 'product', 'add_to_cart', 'checkout'].includes(b.type) ? b.type : 'view';
+  if (type === 'view' || type === 'product') {
+    d.pageviews++;
+    const path = String(b.path || '/').split('?')[0].slice(0, 80);
+    d.pages[path] = (d.pages[path] || 0) + 1;
+  }
+  if (b.newSession) {
+    d.sessions++;
+    let src = 'Direct';
+    try {
+      const ref = b.ref ? new URL(String(b.ref)).hostname.replace(/^www\./, '') : '';
+      const utm = String(b.utm || '').slice(0, 30);
+      src = utm || (ref && !ref.includes('localhost') ? (/google\./.test(ref) ? 'Google' : /instagram|facebook|fb\.|t\.co|linkedin|whatsapp|wa\.me/.test(ref) ? 'Social' : ref) : 'Direct');
+    } catch { /* bad referrer */ }
+    d.sources[src] = (d.sources[src] || 0) + 1;
+    const dev = ['mobile', 'tablet', 'desktop', 'app'].includes(b.device) ? b.device : 'desktop';
+    d.devices[dev] = (d.devices[dev] || 0) + 1;
+  }
+  if (type === 'product' && b.productId) d.productViews[String(b.productId).slice(0, 40)] = (d.productViews[String(b.productId).slice(0, 40)] || 0) + 1;
+  if (type === 'add_to_cart') d.addToCart++;
+  if (type === 'checkout') d.checkouts++;
+  update('traffic', day, {});
+  res.json({ ok: true });
+});
+
+// ---------- Content pages ----------
+r.get('/pages', (_req, res) => {
+  res.json(col('pages').filter((p) => p.published).sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
+    .map(({ slug, title, group, summary, showInFooter, updatedAt }) => ({ slug, title, group, summary, showInFooter, updatedAt })));
+});
+r.get('/pages/:slug', (req, res) => {
+  const p = col('pages').find((x) => x.slug === req.params.slug && x.published);
+  p ? res.json(p) : res.status(404).json({ error: 'Page not found' });
+});
+
+// ---------- Contact, product and general inquiries → CRM lead ----------
+const INQUIRY = {
+  contact: { source: 'Contact form', tags: [] },
+  reseller: { source: 'Reseller application', tags: ['reseller'] },
+  product: { source: 'Product inquiry', tags: ['product'] },
+  callback: { source: 'Callback request', tags: ['callback'] },
+};
+r.post('/contact', rateLimit({ windowMs: 60 * 60e3, max: 10 }), (req, res) => {
+  const s = (v, n = 300) => String(v || '').trim().slice(0, n);
+  const b = req.body || {};
+  if (s(b.website)) return res.json({ ok: true }); // honeypot field, filled only by bots
+  const kind = INQUIRY[b.kind] ? b.kind : 'contact';
+  const lead = { name: s(b.name), email: s(b.email).toLowerCase(), phone: s(b.phone), company: s(b.company), message: s(b.message, 3000) };
+  if (!lead.name || (!lead.email && !lead.phone)) return res.status(400).json({ error: 'Please add your name and a phone number or email.' });
+  if (lead.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(lead.email)) return res.status(400).json({ error: 'That email address does not look right.' });
+  if (kind === 'contact' && !lead.message) return res.status(400).json({ error: 'Please add a short message.' });
+  const product = kind === 'product' ? col('products').find((p) => p.id === b.productId) : null;
+  const qty = Math.max(0, Math.floor(Number(b.qty) || 0));
+  const subject = s(b.subject, 80);
+  const message = [subject && `Topic: ${subject}`, product && `Product: ${product.name}${qty ? ` × ${qty}` : ''}`, s(b.deadline, 40) && `Needed by: ${s(b.deadline, 40)}`, lead.message].filter(Boolean).join('\n');
+  insert('leads', { ...lead, message, city: s(b.city), source: INQUIRY[kind].source, stage: 'new', value: product && qty ? Math.round(unitPrice(product, qty) * qty) : 0, productId: product?.id || null, tags: INQUIRY[kind].tags });
+  sendMail({ to: getSettings().email, subject: `New ${INQUIRY[kind].source.toLowerCase()} from ${lead.name}`, text: [lead.name, lead.company, lead.phone, lead.email, message].filter(Boolean).join('\n') });
+  res.json({ ok: true });
+});
+
+export default r;
