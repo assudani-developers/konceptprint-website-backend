@@ -465,12 +465,12 @@ r.delete('/coupons/:id', managerOnly, (req, res) => res.json({ ok: remove('coupo
 // ---------- Settings ----------
 r.get('/settings', (_req, res) => res.json(getSettings()));
 r.put('/settings', managerOnly, (req, res) => {
-  const text = ['storeName', 'tagline', 'phone', 'whatsapp', 'email', 'address', 'announcement', 'announcementCode', 'instagram', 'facebook', 'linkedin', 'gstin', 'invoicePrefix', 'defaultHsn', 'bankDetails', 'upiId', 'returnPolicy', 'storeState', 'legalName', 'grievanceName', 'grievanceEmail', 'grievancePhone', 'policyUpdated', 'maintenanceMessage'];
+  const text = ['storeName', 'tagline', 'phone', 'whatsapp', 'email', 'address', 'announcement', 'announcementCode', 'offerPopupBadge', 'offerPopupTitle', 'offerPopupSubtitle', 'offerPopupCode', 'offerPopupCtaLabel', 'offerPopupCtaHref', 'offerPopupImage', 'offerPopupImageAlt', 'instagram', 'facebook', 'linkedin', 'gstin', 'invoicePrefix', 'defaultHsn', 'bankDetails', 'upiId', 'returnPolicy', 'storeState', 'legalName', 'grievanceName', 'grievanceEmail', 'grievancePhone', 'policyUpdated', 'maintenanceMessage'];
   const numeric = ['gstRate', 'freeShippingAbove', 'shippingFee', 'businessDiscount', 'resellerDiscount', 'bulkQuoteMin', 'codFee', 'codMaxOrder', 'codAdvancePct', 'prepaidDiscountPct', 'unpaidCancelMinutes', 'abandonedAfterMinutes'];
   const patch = {};
   for (const k of text) if (k in req.body) patch[k] = str(req.body[k], 500);
   for (const k of numeric) if (k in req.body) patch[k] = Number(req.body[k]) || 0;
-  for (const k of ['autoApproveReviews', 'codEnabled', 'payAfterProof', 'notifyCustomers', 'retailEnabled', 'businessEnabled', 'resellerEnabled', 'wholesaleEnabled', 'bulkQuotesEnabled', 'reviewsEnabled', 'couponsEnabled', 'maintenanceMode']) if (k in req.body) patch[k] = !!req.body[k];
+  for (const k of ['autoApproveReviews', 'codEnabled', 'payAfterProof', 'notifyCustomers', 'retailEnabled', 'businessEnabled', 'resellerEnabled', 'wholesaleEnabled', 'bulkQuotesEnabled', 'reviewsEnabled', 'couponsEnabled', 'maintenanceMode', 'offerPopupEnabled']) if (k in req.body) patch[k] = !!req.body[k];
   if (Array.isArray(req.body.shippingZones)) {
     patch.shippingZones = req.body.shippingZones.filter((z) => z.name).slice(0, 20).map((z) => ({
       name: str(z.name, 60), states: (Array.isArray(z.states) ? z.states : String(z.states || '').split(',')).map((x) => str(x, 40)).filter(Boolean),
@@ -489,6 +489,28 @@ r.put('/settings', managerOnly, (req, res) => {
     if (Array.isArray(h.steps)) home.steps = h.steps.filter((x) => x.title).slice(0, 6).map((x) => ({ title: str(x.title, 80), text: str(x.text, 300) }));
     if (Array.isArray(h.studioPoints)) home.studioPoints = h.studioPoints.map((x) => str(x, 120)).filter(Boolean).slice(0, 6);
     patch.home = home;
+  }
+  if (Array.isArray(req.body.offers)) {
+    patch.offers = req.body.offers.filter((o) => o && (o.title || o.image)).slice(0, 8).map((o, idx) => ({
+      id: str(o.id || `off-${idx + 1}`, 40),
+      active: o.active !== false,
+      badge: str(o.badge, 50),
+      title: str(o.title, 120),
+      subtitle: str(o.subtitle, 220),
+      code: str(o.code, 30).toUpperCase(),
+      ctaLabel: str(o.ctaLabel, 40) || 'Explore offer',
+      ctaHref: str(o.ctaHref, 240) || '/products',
+      image: str(o.image, 500),
+      imageAlt: str(o.imageAlt, 200),
+    }));
+  }
+  if (req.body.seo && typeof req.body.seo === 'object') {
+    const prevSeo = getSettings().seo || {};
+    const nextSeo = { ...prevSeo };
+    for (const k of ['title', 'description', 'keywords', 'ogImage', 'geoRegion', 'geoPlacename', 'geoPosition', 'llmsSummary']) {
+      if (k in req.body.seo) nextSeo[k] = str(req.body.seo[k], k === 'llmsSummary' || k === 'keywords' ? 1200 : 320);
+    }
+    patch.seo = nextSeo;
   }
   res.json(setSettings(patch));
 });

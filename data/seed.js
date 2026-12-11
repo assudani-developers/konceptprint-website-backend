@@ -1,5 +1,5 @@
 import bcrypt from 'bcryptjs';
-import { PRODUCT_IMAGES, CATEGORY_IMAGES, HOME, LEGAL, PAGES } from './content.js';
+import { PRODUCT_IMAGES, CATEGORY_IMAGES, HOME, LEGAL, PAGES, DEFAULT_OFFER_POPUP, DEFAULT_OFFERS, DEFAULT_SEO } from './content.js';
 
 const HEX = {
   White: '#FFFFFF', Black: '#1C1C1C', Navy: '#1F2E4D', 'Heather Grey': '#B9B9B4', Maroon: '#6E1F2B', 'Grey Melange': '#9C9C98',
@@ -320,6 +320,9 @@ export const DEFAULT_SETTINGS = {
   ],
   testimonials: [],
   home: HOME,
+  ...DEFAULT_OFFER_POPUP,
+  offers: DEFAULT_OFFERS,
+  seo: DEFAULT_SEO,
   ...LEGAL,
   // Tax & invoices
   invoicePrefix: 'KP',
