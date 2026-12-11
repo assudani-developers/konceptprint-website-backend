@@ -201,4 +201,80 @@ test('Koncept Website Backend E2E, RBAC, Concurrency, Security & Stress Suite', 
     assert.equal(parsed.service, 'website-backend');
     assert.ok(Array.isArray(parsed.data.categories) && parsed.data.categories.length >= 10);
   });
+
+  await t.test('6. Admin granular channel & maintenance toggles enforcement', async () => {
+    const toggle = async (patch) => {
+      const r = await fetch(`${WEB_BASE}/api/admin/settings`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', ...adminHeader },
+        body: JSON.stringify(patch),
+      });
+      assert.equal(r.status, 200);
+      return r.json();
+    };
+
+    try {
+      await toggle({
+        resellerEnabled: false,
+        wholesaleEnabled: false,
+        bulkQuotesEnabled: false,
+        couponsEnabled: false,
+        reviewsEnabled: false,
+        maintenanceMode: true,
+        maintenanceMessage: 'Scheduled press maintenance',
+      });
+
+      const pubSettings = await (await fetch(`${WEB_BASE}/api/settings`)).json();
+      assert.equal(pubSettings.resellerEnabled, false);
+      assert.equal(pubSettings.wholesaleEnabled, false);
+      assert.equal(pubSettings.bulkQuotesEnabled, false);
+      assert.equal(pubSettings.couponsEnabled, false);
+      assert.equal(pubSettings.reviewsEnabled, false);
+      assert.equal(pubSettings.maintenanceMode, true);
+
+      const couponRes = await fetch(`${WEB_BASE}/api/coupons/validate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: 'KONCEPT10', items: [{ productId: 'p-mug', qty: 1 }] }),
+      });
+      assert.equal(couponRes.status, 403);
+
+      const resellerApplyRes = await fetch(`${WEB_BASE}/api/contact`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'Test Agency', email: 'agency@example.com', kind: 'reseller', message: 'Apply' }),
+      });
+      assert.equal(resellerApplyRes.status, 403);
+
+      const quoteRes = await fetch(`${WEB_BASE}/api/quotes`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'Bulk Lead', phone: '9876543210', email: 'bulk@example.com', qty: 100 }),
+      });
+      assert.equal(quoteRes.status, 403);
+
+      const maintOrderRes = await fetch(`${WEB_BASE}/api/orders`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': `maint-${Date.now()}` },
+        body: JSON.stringify({
+          items: [{ productId: 'p-mug', qty: 1, selections: {} }],
+          address: { name: 'Maint User', phone: '9876543210', email: 'm@example.com', line1: 'Road 1', city: 'Jaipur', state: 'Rajasthan', pincode: '302001' },
+          paymentMethod: 'cod',
+        }),
+      });
+      assert.equal(maintOrderRes.status, 503);
+    } finally {
+      await toggle({
+        retailEnabled: true,
+        businessEnabled: true,
+        resellerEnabled: true,
+        wholesaleEnabled: true,
+        bulkQuotesEnabled: true,
+        reviewsEnabled: true,
+        couponsEnabled: true,
+        maintenanceMode: false,
+        maintenanceMessage: '',
+      });
+    }
+  });
 });

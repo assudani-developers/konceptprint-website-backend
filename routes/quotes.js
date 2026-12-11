@@ -11,6 +11,10 @@ const s = (v, n = 500) => (typeof v === 'string' ? v.trim().slice(0, n) : '');
 export const QUOTE_STATUSES = ['new', 'in-review', 'quoted', 'accepted', 'closed'];
 
 r.post('/', optionalUser, rateLimit({ windowMs: 60 * 60e3, max: 15 }), (req, res) => {
+  const settings = getSettings();
+  if (settings.bulkQuotesEnabled === false || settings.businessEnabled === false) {
+    return res.status(403).json({ error: 'Bulk quote requests are currently paused by the store admin.' });
+  }
   const b = req.body || {};
   const q = {
     company: s(b.company), contactName: s(b.contactName), email: s(b.email).toLowerCase(), phone: s(b.phone),

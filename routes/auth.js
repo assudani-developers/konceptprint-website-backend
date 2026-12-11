@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import bcrypt from 'bcryptjs';
-import { col, insert, update, findById, code } from '../lib/db.js';
+import { col, insert, update, findById, code, getSettings } from '../lib/db.js';
 import { signToken, requireUser, publicUser, revokeRequestToken } from '../lib/auth.js';
 import { sendMail } from '../lib/mailer.js';
 import { rateLimit } from '../lib/rateLimit.js';
@@ -21,6 +21,9 @@ r.post('/register', limiter, (req, res) => {
   const password = req.body.password || '';
   // Reseller accounts are created by the admin only.
   const accountType = req.body.accountType === 'business' ? 'business' : 'personal';
+  if (accountType === 'business' && getSettings().businessEnabled === false) {
+    return res.status(403).json({ error: 'Business account registration is currently paused.' });
+  }
   if (!name || !email || password.length < 6) return res.status(400).json({ error: 'Name, email and a 6+ character password are required.' });
   if (!/^\S+@\S+\.\S+$/.test(email)) return res.status(400).json({ error: 'Please enter a valid email.' });
   if (phone && !/^[+\d\s-]{10,15}$/.test(phone)) return res.status(400).json({ error: 'Please enter a valid phone number.' });
@@ -44,6 +47,9 @@ r.post('/login', limiter, (req, res) => {
   const user = findLogin(req.body.email || req.body.loginId);
   if (!user || !bcrypt.compareSync(req.body.password || '', user.passwordHash)) return res.status(401).json({ error: 'Incorrect email / login ID or password.' });
   if (user.active === false) return res.status(403).json({ error: 'This account is disabled. Please contact us.' });
+  if (user.accountType === 'reseller' && getSettings().resellerEnabled === false) {
+    return res.status(403).json({ error: 'Reseller portal access is currently paused by the store admin.' });
+  }
   update('users', user.id, { lastLoginAt: new Date().toISOString() });
   res.json({ token: signToken({ sub: user.id, role: 'customer' }), user: publicUser(user) });
 });

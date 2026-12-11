@@ -465,12 +465,12 @@ r.delete('/coupons/:id', managerOnly, (req, res) => res.json({ ok: remove('coupo
 // ---------- Settings ----------
 r.get('/settings', (_req, res) => res.json(getSettings()));
 r.put('/settings', managerOnly, (req, res) => {
-  const text = ['storeName', 'tagline', 'phone', 'whatsapp', 'email', 'address', 'announcement', 'announcementCode', 'instagram', 'facebook', 'linkedin', 'gstin', 'invoicePrefix', 'defaultHsn', 'bankDetails', 'upiId', 'returnPolicy', 'storeState', 'legalName', 'grievanceName', 'grievanceEmail', 'grievancePhone', 'policyUpdated'];
+  const text = ['storeName', 'tagline', 'phone', 'whatsapp', 'email', 'address', 'announcement', 'announcementCode', 'instagram', 'facebook', 'linkedin', 'gstin', 'invoicePrefix', 'defaultHsn', 'bankDetails', 'upiId', 'returnPolicy', 'storeState', 'legalName', 'grievanceName', 'grievanceEmail', 'grievancePhone', 'policyUpdated', 'maintenanceMessage'];
   const numeric = ['gstRate', 'freeShippingAbove', 'shippingFee', 'businessDiscount', 'resellerDiscount', 'bulkQuoteMin', 'codFee', 'codMaxOrder', 'codAdvancePct', 'prepaidDiscountPct', 'unpaidCancelMinutes', 'abandonedAfterMinutes'];
   const patch = {};
   for (const k of text) if (k in req.body) patch[k] = str(req.body[k], 500);
   for (const k of numeric) if (k in req.body) patch[k] = Number(req.body[k]) || 0;
-  for (const k of ['autoApproveReviews', 'codEnabled', 'payAfterProof', 'notifyCustomers', 'retailEnabled']) if (k in req.body) patch[k] = !!req.body[k];
+  for (const k of ['autoApproveReviews', 'codEnabled', 'payAfterProof', 'notifyCustomers', 'retailEnabled', 'businessEnabled', 'resellerEnabled', 'wholesaleEnabled', 'bulkQuotesEnabled', 'reviewsEnabled', 'couponsEnabled', 'maintenanceMode']) if (k in req.body) patch[k] = !!req.body[k];
   if (Array.isArray(req.body.shippingZones)) {
     patch.shippingZones = req.body.shippingZones.filter((z) => z.name).slice(0, 20).map((z) => ({
       name: str(z.name, 60), states: (Array.isArray(z.states) ? z.states : String(z.states || '').split(',')).map((x) => str(x, 40)).filter(Boolean),

@@ -201,15 +201,27 @@ export function createOrder(body, user, opts = {}) {
 
 function checkRetailAccess(user) {
   const settings = getSettings();
+  if (settings.maintenanceMode === true) {
+    return {
+      status: 503,
+      message: settings.maintenanceMessage || 'Checkout is temporarily paused for store maintenance. Please try again shortly.',
+    };
+  }
+  if (user?.accountType === 'reseller' && settings.resellerEnabled === false) {
+    return { status: 403, message: 'The Reseller ordering portal is currently paused by the store admin.' };
+  }
+  if (user?.accountType === 'business' && settings.businessEnabled === false) {
+    return { status: 403, message: 'Corporate & Business ordering is currently paused by the store admin.' };
+  }
   if (settings.retailEnabled === false && !['business', 'reseller'].includes(user?.accountType)) {
-    return 'Direct retail checkout is currently paused. Order via a Business or Reseller account, or request a bulk quote.';
+    return { status: 403, message: 'Direct retail checkout is currently paused. Order via a Business or Reseller account, or request a bulk quote.' };
   }
   return null;
 }
 
 r.post('/quote', optionalUser, rateLimit({ tier: 'quote', windowMs: 60e3, max: 120 }), (req, res) => {
   const blocked = checkRetailAccess(req.user);
-  if (blocked) return res.status(403).json({ error: blocked });
+  if (blocked) return res.status(blocked.status).json({ error: blocked.message });
   const q = buildQuote({
     items: req.body.items, user: req.user, email: s(req.body.email).toLowerCase(), couponCode: req.body.couponCode,
     paymentMethod: req.body.paymentMethod, state: req.body.state,
@@ -221,7 +233,7 @@ r.post('/quote', optionalUser, rateLimit({ tier: 'quote', windowMs: 60e3, max: 1
 r.post('/', optionalUser, rateLimit({ tier: 'order', windowMs: 10 * 60e3, max: 40 }), async (req, res, next) => {
   try {
     const blocked = checkRetailAccess(req.user);
-    if (blocked) return res.status(403).json({ error: blocked });
+    if (blocked) return res.status(blocked.status).json({ error: blocked.message });
     const headerKey = req.headers['idempotency-key'] ? String(req.headers['idempotency-key']) : '';
     const result = await createOrderAtomic(req.body, req.user, { idempotencyKey: headerKey });
     return res.status(result.statusCode || 200).json(result.body);

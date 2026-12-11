@@ -37,7 +37,7 @@ export const withMeta = (p, user) => {
     minQty: sorted[0]?.min || 1,
     inStock: !p.trackStock || p.stock >= (sorted[0]?.min || 1),
     stock: p.trackStock ? p.stock : null,
-    blankEnabled: !!blankSorted.length,
+    blankEnabled: settings.wholesaleEnabled !== false && !!blankSorted.length,
     ...blank,
   };
 };
@@ -46,7 +46,7 @@ r.get('/settings', async (_req, res) => {
   const cached = await cacheGet('api:settings');
   if (cached) return res.json(cached);
   const s = getSettings();
-  const keys = ['storeName', 'tagline', 'phone', 'whatsapp', 'email', 'address', 'gstRate', 'freeShippingAbove', 'shippingFee', 'businessDiscount', 'resellerDiscount', 'bulkQuoteMin', 'retailEnabled', 'announcement', 'announcementCode', 'instagram', 'facebook', 'linkedin', 'gstin', 'heroWords', 'stats', 'testimonials', 'upiId', 'bankDetails', 'storeState', 'codEnabled', 'codFee', 'codMaxOrder', 'shippingZones', 'prepaidDiscountPct', 'home', 'legalName', 'grievanceName', 'grievanceEmail', 'grievancePhone', 'policyUpdated'];
+  const keys = ['storeName', 'tagline', 'phone', 'whatsapp', 'email', 'address', 'gstRate', 'freeShippingAbove', 'shippingFee', 'businessDiscount', 'resellerDiscount', 'bulkQuoteMin', 'retailEnabled', 'businessEnabled', 'resellerEnabled', 'wholesaleEnabled', 'bulkQuotesEnabled', 'reviewsEnabled', 'couponsEnabled', 'maintenanceMode', 'maintenanceMessage', 'announcement', 'announcementCode', 'instagram', 'facebook', 'linkedin', 'gstin', 'heroWords', 'stats', 'testimonials', 'upiId', 'bankDetails', 'storeState', 'codEnabled', 'codFee', 'codMaxOrder', 'shippingZones', 'prepaidDiscountPct', 'home', 'legalName', 'grievanceName', 'grievanceEmail', 'grievancePhone', 'policyUpdated'];
   const out = Object.fromEntries(keys.map((k) => [k, s[k]]));
   await cacheSet('api:settings', out, 60);
   res.json(out);
@@ -108,6 +108,7 @@ r.get('/products/:slug', (req, res) => {
 });
 
 r.post('/products/:id/reviews', requireUser, rateLimit({ windowMs: 60 * 60e3, max: 10 }), (req, res) => {
+  if (getSettings().reviewsEnabled === false) return res.status(403).json({ error: 'Customer reviews are currently disabled.' });
   const p = findById('products', req.params.id);
   if (!p) return res.status(404).json({ error: 'Product not found' });
   const rating = Math.round(Number(req.body.rating));
@@ -132,6 +133,7 @@ r.get('/reviews', (_req, res) => {
 });
 
 r.post('/reviews', rateLimit({ windowMs: 60 * 60e3, max: 12 }), (req, res) => {
+  if (getSettings().reviewsEnabled === false) return res.status(403).json({ error: 'Customer reviews are currently disabled.' });
   const rating = Math.round(Number(req.body.rating));
   const text = String(req.body.text || '').trim().slice(0, 1500);
   const name = req.user?.name || String(req.body.name || '').trim().slice(0, 80);
@@ -156,6 +158,7 @@ r.post('/reviews', rateLimit({ windowMs: 60 * 60e3, max: 12 }), (req, res) => {
 });
 
 r.post('/coupons/validate', rateLimit({ windowMs: 10 * 60e3, max: 60 }), (req, res) => {
+  if (getSettings().couponsEnabled === false) return res.status(403).json({ error: 'Promo codes are currently paused.' });
   const c = findCoupon(req.body.code);
   const priced = Array.isArray(req.body.items) && req.body.items.length ? priceLines(req.body.items, req.user) : { lines: [] };
   const lines = priced.lines || [];
@@ -250,6 +253,9 @@ r.post('/contact', rateLimit({ windowMs: 60 * 60e3, max: 10 }), (req, res) => {
   const b = req.body || {};
   if (s(b.website)) return res.json({ ok: true }); // honeypot field, filled only by bots
   const kind = INQUIRY[b.kind] ? b.kind : 'contact';
+  if (kind === 'reseller' && getSettings().resellerEnabled === false) {
+    return res.status(403).json({ error: 'New reseller applications are currently closed.' });
+  }
   const lead = { name: s(b.name), email: s(b.email).toLowerCase(), phone: s(b.phone), company: s(b.company), message: s(b.message, 3000) };
   if (!lead.name || (!lead.email && !lead.phone)) return res.status(400).json({ error: 'Please add your name and a phone number or email.' });
   if (lead.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(lead.email)) return res.status(400).json({ error: 'That email address does not look right.' });
