@@ -125,7 +125,7 @@ const productFields = (b) => {
   const out = {};
   for (const k of ['name', 'slug', 'categoryId', 'art', 'tint', 'short', 'description', 'turnaround', 'badge', 'unitLabel', 'sku', 'metaTitle', 'metaDescription', 'hsn', 'vendor', 'barcode']) if (k in b) out[k] = str(b[k], 3000);
   for (const k of ['active', 'featured', 'corporate', 'trackStock', 'blankEnabled']) if (k in b) out[k] = !!b[k];
-  for (const k of ['lowStock', 'costPrice', 'weight']) if (k in b) out[k] = Math.max(0, Number(b[k]) || 0);
+  for (const k of ['lowStock', 'costPrice', 'weight', 'mrp']) if (k in b) out[k] = Math.max(0, Number(b[k]) || 0);
   if ('gstRate' in b) out.gstRate = b.gstRate === '' || b.gstRate == null ? null : Math.max(0, Number(b.gstRate) || 0);
   if (Array.isArray(b.blankTiers)) out.blankTiers = tierList(b.blankTiers.filter((t) => t.price !== '' && t.price != null));
   if (Array.isArray(b.tags)) out.tags = b.tags.map((x) => str(x, 30)).filter(Boolean);
@@ -488,6 +488,21 @@ r.put('/settings', managerOnly, (req, res) => {
     }
     if (Array.isArray(h.steps)) home.steps = h.steps.filter((x) => x.title).slice(0, 6).map((x) => ({ title: str(x.title, 80), text: str(x.text, 300) }));
     if (Array.isArray(h.studioPoints)) home.studioPoints = h.studioPoints.map((x) => str(x, 120)).filter(Boolean).slice(0, 6);
+    // Repeatable home sections: each is a list of objects with fixed text fields.
+    const LISTS = {
+      giftRanges: [12, { icon: 30, title: 80, text: 300, href: 240, cta: 60 }, 'title'],
+      occasions: [16, { icon: 30, label: 60, href: 240 }, 'label'],
+      whyItems: [9, { icon: 30, title: 80, text: 300 }, 'title'],
+      faqs: [20, { q: 200, a: 1200 }, 'q'],
+      trustItems: [6, { icon: 30, text: 80 }, 'text'],
+      capabilities: [8, { icon: 30, title: 80, text: 300 }, 'title'],
+      showkaseStats: [6, { title: 40, text: 80 }, 'title'],
+    };
+    for (const [key, [max, fields, required]] of Object.entries(LISTS)) {
+      if (!Array.isArray(h[key])) continue;
+      home[key] = h[key].filter((x) => x && String(x[required] || '').trim()).slice(0, max)
+        .map((x) => Object.fromEntries(Object.entries(fields).map(([f, len]) => [f, str(x[f], len)])));
+    }
     patch.home = home;
   }
   if (Array.isArray(req.body.offers)) {

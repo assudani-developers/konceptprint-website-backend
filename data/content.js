@@ -5,6 +5,8 @@
 // Photos are from Unsplash (free licence, https://unsplash.com/license) and are stored on
 // this server under /uploads/stock. Replace any of them from the admin panel.
 
+import { GIFT_HOME } from './giftCatalog.js';
+
 const S = (f) => `/uploads/stock/${f}.webp`;
 
 export const PRODUCT_IMAGES = {
@@ -93,6 +95,7 @@ export const HOME = {
   aboutImageAlt: 'Print studio desk with swatches and paper samples',
   inquiryTitle: 'Have a larger job in mind?',
   inquiryText: 'Tell us what you need and a print specialist will call you back with options and a price, usually the same working day.',
+  ...GIFT_HOME,
 };
 
 export const DEFAULT_OFFER_POPUP = {

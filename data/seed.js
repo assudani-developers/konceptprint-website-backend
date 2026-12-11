@@ -1,5 +1,6 @@
 import bcrypt from 'bcryptjs';
 import { PRODUCT_IMAGES, CATEGORY_IMAGES, HOME, LEGAL, PAGES, DEFAULT_OFFER_POPUP, DEFAULT_OFFERS, DEFAULT_SEO } from './content.js';
+import { GIFT_CATEGORIES, GIFT_PRODUCTS } from './giftCatalog.js';
 
 const HEX = {
   White: '#FFFFFF', Black: '#1C1C1C', Navy: '#1F2E4D', 'Heather Grey': '#B9B9B4', Maroon: '#6E1F2B', 'Grey Melange': '#9C9C98',
@@ -364,7 +365,7 @@ const BLANK = {
 };
 const PRINT_ONLY = ['Print area', 'Logo', 'Decoration', 'Embroidery', 'Print', 'Printing', 'Sides'];
 const TAX = { 'cat-apparel': ['6109', 5], 'cat-drinkware': ['6912', 18], 'cat-gifts': ['4820', 18], 'cat-packaging': ['4819', 18], 'cat-id': ['3926', 18], 'cat-signs': ['4911', 18] };
-const withWholesale = (p) => {
+export const withWholesale = (p) => {
   const [hsn, gstRate] = TAX[p.categoryId] || ['4911', 18];
   return {
     ...p,
@@ -383,9 +384,9 @@ export function buildSeed() {
   const now = new Date().toISOString();
   return {
     settings: { ...DEFAULT_SETTINGS },
-    categories: CATEGORIES.map((c, i) => ({ ...c, image: CATEGORY_IMAGES[c.id] || '', order: i, active: true, createdAt: now })),
+    categories: [...CATEGORIES, ...GIFT_CATEGORIES].map((c, i) => ({ ...c, image: c.image || CATEGORY_IMAGES[c.id] || '', order: i, active: true, createdAt: now })),
     pages: PAGES.map((pg, i) => ({ ...pg, order: i, createdAt: now, updatedAt: now })),
-    products: PRODUCTS.map((p, i) => withWholesale({ ...p, images: p.images?.length ? p.images : PRODUCT_IMAGES[p.id] || [], sku: p.sku || `KP-${String(i + 1).padStart(3, '0')}`, createdAt: now })),
+    products: [...PRODUCTS, ...GIFT_PRODUCTS].map((p, i) => withWholesale({ ...p, images: p.images?.length ? p.images : PRODUCT_IMAGES[p.id] || [], sku: p.sku || `KP-${String(i + 1).padStart(3, '0')}`, createdAt: now })),
     admins: [
       { id: 'admin-1', name: 'Koncept Admin (Client)', role: 'owner', active: true, email: adminEmail, passwordHash: bcrypt.hashSync(adminPass, 10), createdAt: now },
       { id: 'admin-dev', name: 'Piyush Assudani (Developer)', role: 'owner', active: true, email: devEmail, passwordHash: bcrypt.hashSync(devPass, 10), createdAt: now },
