@@ -22,7 +22,14 @@ async function waitHealth(url) {
   throw new Error(`Health timeout for ${url}`);
 }
 
-test('Koncept Website Backend E2E, RBAC, Concurrency, Security & Stress Suite', async (t) => {
+// This suite TRUNCATES and reseeds the database. It only runs against a local database,
+// never a hosted one (for example Supabase in .env): set TEST_DATABASE_URL to override on purpose.
+if (process.env.TEST_DATABASE_URL) process.env.DATABASE_URL = process.env.TEST_DATABASE_URL;
+const DB_URL = process.env.DATABASE_URL || 'postgresql://localhost:5432/';
+const DB_IS_LOCAL = /@?(localhost|127\.0\.0\.1|\[::1\])(:\d+)?\//.test(DB_URL.replace(/^[a-z]+:\/\/[^@]*@/, '//'));
+const SKIP_REASON = DB_IS_LOCAL || process.env.TEST_DATABASE_URL ? false : 'DATABASE_URL is not a local database; refusing to wipe it (set TEST_DATABASE_URL to a throwaway DB)';
+
+test('Koncept Website Backend E2E, RBAC, Concurrency, Security & Stress Suite', { skip: SKIP_REASON }, async (t) => {
   const backupDir = path.join(WEBSITE_BACKEND_DIR, 'backups', 'ci-test-run');
   const testRunId = Date.now();
   const commonEnv = {

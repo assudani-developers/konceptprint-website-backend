@@ -29,7 +29,7 @@ function waConfig() {
   return {
     enabled: cur.enabled !== false,
     businessNumber: cur.businessNumber || '',
-    welcomeReply: cur.welcomeReply || 'Hi! Thanks for messaging Koncept Print. Share your budget & qty and we will send a curated Showkase link right away.',
+    welcomeReply: cur.welcomeReply || 'Hi! Thanks for messaging Koncept Print. Share your budget & qty and we will send a curated proposal board right away.',
     triggers: Array.isArray(cur.triggers) ? cur.triggers : [],
     meta: cur.meta || {},
   };

@@ -202,7 +202,7 @@ CREATE INDEX IF NOT EXISTS idx_collections_name_status ON collections (col_name,
 INSERT INTO roles (id, name, description) VALUES
   ('owner', 'Owner', 'Full system access including billing, staff, and security settings'),
   ('manager', 'Manager', 'Operations, storefront, catalogue, orders, quotes, and reporting'),
-  ('sales', 'Sales', 'Quotes, Showkase links, CRM leads, WhatsApp desk, and orders'),
+  ('sales', 'Sales', 'Quotes, proposal board links, CRM leads, WhatsApp desk, and orders'),
   ('production', 'Production', 'Mockup proofs, print queue, purchase orders, and inventory'),
   ('dispatch', 'Dispatch', 'Packing, dispatches, tracking numbers, and sample pickups'),
   ('viewer', 'Viewer', 'Read-only access to dashboards, analytics, and reports')
@@ -220,7 +220,7 @@ INSERT INTO permissions (id, key, description, module) VALUES
   ('perm_refund_payment', 'refund_payment', 'Issue customer refunds', 'billing'),
   ('perm_manage_quotes', 'manage_quotes', 'Create and manage bulk quotes and RFQs', 'quotes'),
   ('perm_manage_leads', 'manage_leads', 'Manage CRM leads pipeline and follow-ups', 'crm'),
-  ('perm_manage_showcases', 'manage_showcases', 'Create and share Showkase boards', 'showcases'),
+  ('perm_manage_showcases', 'manage_showcases', 'Create and share client proposal boards', 'showcases'),
   ('perm_manage_customers', 'manage_customers', 'View and update customer/reseller profiles', 'crm'),
   ('perm_manage_catalogue', 'manage_catalogue', 'Manage products, categories, coupons and gift boxes', 'catalogue'),
   ('perm_manage_inventory', 'manage_inventory', 'Adjust inventory stock and sample loans', 'inventory'),
