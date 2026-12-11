@@ -241,6 +241,43 @@ r.get('/pages/:slug', (req, res) => {
   p ? res.json(p) : res.status(404).json({ error: 'Page not found' });
 });
 
+const PIN_STATES = [
+  [/^11/, 'Delhi'], [/^12|^13/, 'Haryana'], [/^14|^15|^16/, 'Punjab'], [/^17/, 'Himachal Pradesh'],
+  [/^18|^19/, 'Jammu & Kashmir'], [/^2[0-8]/, 'Uttar Pradesh'], [/^3[0-4]/, 'Rajasthan'], [/^3[6-9]/, 'Gujarat'],
+  [/^4[0-4]/, 'Maharashtra'], [/^4[5-8]/, 'Madhya Pradesh'], [/^49/, 'Chhattisgarh'], [/^5[0-3]/, 'Telangana'],
+  [/^5[6-9]/, 'Karnataka'], [/^6[0-4]/, 'Tamil Nadu'], [/^6[7-9]/, 'Kerala'], [/^7[0-4]/, 'West Bengal'],
+  [/^75|^76|^77/, 'Odisha'], [/^78/, 'Assam'], [/^8[0-5]/, 'Bihar'],
+];
+
+r.get('/shipping/estimate', rateLimit({ tier: 'quote', windowMs: 60e3, max: 120 }), (req, res) => {
+  const pin = String(req.query.pincode || '').replace(/\D/g, '');
+  if (!/^[1-9]\d{5}$/.test(pin)) return res.status(400).json({ error: 'Enter a valid 6-digit Indian PIN code.' });
+  const s = getSettings();
+  const state = (PIN_STATES.find(([re]) => re.test(pin))?.[1]) || 'Rest of India';
+  const zones = Array.isArray(s.shippingZones) ? s.shippingZones : [];
+  const zone = zones.find((z) => (z.states || []).some((st) => st.toLowerCase() === state.toLowerCase()))
+    || zones.find((z) => !(z.states || []).length)
+    || { name: state, fee: s.shippingFee ?? 79, freeAbove: s.freeShippingAbove ?? 999, days: state === 'Rajasthan' ? '2–3 days' : '4–7 days' };
+
+  const subtotal = Math.max(0, Number(req.query.subtotal) || 0);
+  const freeShipping = subtotal >= (zone.freeAbove || 999);
+  const fee = freeShipping ? 0 : (zone.fee ?? 79);
+  const nums = String(zone.days || '3-6').match(/\d+/g)?.map(Number) || [3, 6];
+  const addDaysFmt = (d) => new Date(Date.now() + (d + 2) * 864e5).toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short' });
+  res.json({
+    pincode: pin,
+    state,
+    zoneName: zone.name || state,
+    deliveryWindow: zone.days || '4–7 days',
+    estimatedFrom: addDaysFmt(nums[0] || 3),
+    estimatedTo: addDaysFmt(nums[1] || nums[0] || 6),
+    fee,
+    freeAbove: zone.freeAbove || 999,
+    freeShipping,
+    codAvailable: s.codEnabled !== false && (s.codMaxOrder ? subtotal <= s.codMaxOrder : true),
+  });
+});
+
 // ---------- Contact, product and general inquiries → CRM lead ----------
 const INQUIRY = {
   contact: { source: 'Contact form', tags: [] },

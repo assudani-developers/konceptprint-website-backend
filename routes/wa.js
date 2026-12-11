@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import crypto from 'crypto';
 import { col, findById, insert, update, remove, getRoot, patchRoot, getSettings } from '../lib/db.js';
 import {
   cleanPhone,
@@ -148,10 +149,21 @@ export function createWaWebhookRouter() {
 
   w.post('/', async (req, res) => {
     ensureWaSeeded();
+    const cfg = getMetaConfig(waConfig());
+    const appSecret = waConfig().meta?.appSecret || process.env.META_APP_SECRET || '';
+    if (appSecret) {
+      const sig = String(req.headers['x-hub-signature-256'] || '');
+      const expected = 'sha256=' + crypto.createHmac('sha256', appSecret).update(JSON.stringify(req.body || {})).digest('hex');
+      if (!sig || sig.length !== expected.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) {
+        return res.status(401).json({ error: 'Invalid Meta webhook signature' });
+      }
+    }
     res.status(200).json({ status: 'received' });
 
     const body = req.body || {};
     insert('waWebhookLogs', { payload: body, receivedAt: new Date().toISOString() });
+    const logs = col('waWebhookLogs');
+    if (logs.length > 100) logs.length = 100;
     if (!body.entry || !Array.isArray(body.entry)) return;
 
     for (const entry of body.entry) {
@@ -291,6 +303,7 @@ export function createWaRouter() {
         verifyToken: meta.verifyToken,
         hasToken: Boolean(meta.accessToken),
         tokenPreview: meta.accessToken ? `${meta.accessToken.slice(0, 6)}••••${meta.accessToken.slice(-4)}` : '',
+        hasSecret: Boolean(wa.meta?.appSecret || process.env.META_APP_SECRET),
         configured: meta.configured,
       },
       storeName: store.storeName,
@@ -307,6 +320,9 @@ export function createWaRouter() {
     if (metaPatch.verifyToken != null) nextMeta.verifyToken = str(metaPatch.verifyToken, 120);
     if (metaPatch.accessToken != null && !String(metaPatch.accessToken).includes('••••')) {
       nextMeta.accessToken = str(metaPatch.accessToken, 400);
+    }
+    if (metaPatch.appSecret != null && !String(metaPatch.appSecret).includes('••••')) {
+      nextMeta.appSecret = str(metaPatch.appSecret, 200);
     }
 
     const updated = patchRoot('whatsapp', {

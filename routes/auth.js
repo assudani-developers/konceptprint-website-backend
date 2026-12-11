@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { Router } from 'express';
 import bcrypt from 'bcryptjs';
 import { col, insert, update, findById, code, getSettings } from '../lib/db.js';
@@ -58,7 +59,7 @@ r.post('/login', limiter, (req, res) => {
 r.post('/forgot', limiter, async (req, res) => {
   const user = findLogin(req.body.email);
   if (user) {
-    const otp = String(Math.floor(100000 + Math.random() * 900000));
+    const otp = String(crypto.randomInt(100000, 1000000));
     const list = col('resets');
     for (let i = list.length - 1; i >= 0; i--) if (list[i].userId === user.id) list.splice(i, 1);
     insert('resets', { userId: user.id, otpHash: bcrypt.hashSync(otp, 8), expires: Date.now() + 15 * 60e3, tries: 0 });

@@ -3,7 +3,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import express from 'express';
 import { loadDb, close, insert, getSnapshot, getPool } from './lib/db.js';
-import { verifyJwt } from './lib/auth.js';
+import { verifyJwt, requireAdmin } from './lib/auth.js';
 import {
   corsMiddleware,
   createErrorTracker,
@@ -80,9 +80,12 @@ app.use('/api/quotes', quoteRoutes);
 app.use('/api/showcases', showcaseRoutes);
 app.use('/api/uploads', uploadRoutes);
 app.use('/api/payments', paymentRoutes);
+const requireWaAccess = (req, res, next) => (['owner', 'manager', 'sales'].includes(req.admin?.role || 'owner') ? next() : res.status(403).json({ error: 'WhatsApp CRM requires owner, manager, or sales permissions.' }));
+
 app.use('/api/admin', adminRoutes);
+app.use('/api/admin/wa', requireAdmin, requireWaAccess, createWaRouter());
 app.use('/api/webhook/whatsapp', createWaWebhookRouter());
-app.use('/api/wa', createWaRouter());
+app.use('/api/wa', requireAdmin, requireWaAccess, createWaRouter());
 
 app.use((req, res) => res.status(404).json({ error: `No route ${req.method} ${req.path}` }));
 app.use(errorTracker.middleware);

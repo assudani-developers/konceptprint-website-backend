@@ -1,9 +1,10 @@
+import crypto from 'crypto';
 import { Router } from 'express';
 import {
   col, insert, findById, getSettings, setSettings, code, update,
   withTransaction, atomicStockDelta, runIdempotent, upsertRowDirect,
 } from '../lib/db.js';
-import { optionalUser, requireUser } from '../lib/auth.js';
+import { optionalUser, requireUser, readTokenFromReq } from '../lib/auth.js';
 import { buildQuote, financialYear } from '../lib/commerce.js';
 import { adjustStock } from '../lib/stock.js';
 import { sendMail } from '../lib/mailer.js';
@@ -80,6 +81,7 @@ export async function createOrderAtomic(body, user, { by = 'customer', allowAnyM
     const orderDoc = {
       number: code('KP'),
       invoiceNo: nextInvoiceNo(),
+      viewToken: crypto.randomBytes(16).toString('hex'),
       idempotencyKey: key || undefined,
       cartId: s(body.cartId).slice(0, 64) || undefined,
       userId: user?.id || null,
@@ -180,7 +182,7 @@ export function createOrder(body, user, opts = {}) {
   const advance = method === 'cod' && q.payment.cod.advancePct ? Math.round((q.totals.total * q.payment.cod.advancePct) / 100) : 0;
   const now = new Date().toISOString();
   const order = insert('orders', {
-    number: code('KP'), invoiceNo: nextInvoiceNo(), idempotencyKey: key || undefined,
+    number: code('KP'), invoiceNo: nextInvoiceNo(), viewToken: crypto.randomBytes(16).toString('hex'), idempotencyKey: key || undefined,
     cartId: s(body.cartId).slice(0, 64) || undefined, userId: user?.id || null,
     customerType: user?.accountType || 'guest', company: isOrg ? user.company || s(body.company) : s(body.company),
     gstin: (isOrg && user.gstin ? user.gstin : s(body.gstin)).toUpperCase(),
@@ -256,9 +258,17 @@ r.get('/track', rateLimit({ tier: 'track', windowMs: 10 * 60e3, max: 60 }), (req
   res.json({ order: pub });
 });
 
-r.get('/:id', (req, res) => {
+r.get('/:id', optionalUser, (req, res) => {
   const o = findById('orders', req.params.id);
   if (!o) return res.status(404).json({ error: 'Order not found' });
+  const key = s(req.query.k || req.headers['x-order-key']);
+  const t = readTokenFromReq(req);
+  const isAdmin = t?.role === 'admin' && !!findById('admins', t.sub);
+  const isOwner = req.user && (o.userId === req.user.id || (o.address?.email && o.address.email === req.user.email));
+  const hasKey = o.viewToken && key && key === o.viewToken;
+  if (o.viewToken && !isAdmin && !isOwner && !hasKey) {
+    return res.status(403).json({ error: 'Order access key or login required.' });
+  }
   const { internalNote, idempotencyKey, ...pub } = o;
   res.json({ order: pub });
 });

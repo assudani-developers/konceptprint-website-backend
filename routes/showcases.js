@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { col, insert, update, slugify, code, getSettings } from '../lib/db.js';
-import { optionalUser } from '../lib/auth.js';
+import { optionalUser, requireAdmin } from '../lib/auth.js';
 import { withMeta } from './catalog.js';
 import { unitPrice, round2 } from '../lib/pricing.js';
 
@@ -63,7 +63,7 @@ function hydrateShowcase(sc, user) {
   };
 }
 
-r.get('/', (req, res) => {
+r.get('/', requireAdmin, (req, res) => {
   const list = col('showcases').map((sc) => hydrateShowcase(sc, req.user));
   res.json(list);
 });
@@ -74,10 +74,12 @@ r.get('/:slug', (req, res) => {
   if (req.query.track === '1') {
     update('showcases', sc.id, { views: (sc.views || 0) + 1, lastViewedAt: new Date().toISOString() });
   }
-  res.json(hydrateShowcase(sc, req.user));
+  const hydrated = hydrateShowcase(sc, req.user);
+  const { phone, email, ...pub } = hydrated;
+  res.json(pub);
 });
 
-r.post('/', (req, res) => {
+r.post('/', requireAdmin, (req, res) => {
   const b = req.body || {};
   const clientName = s(b.clientName, 120);
   const company = s(b.company, 140) || clientName;

@@ -277,4 +277,84 @@ test('Koncept Website Backend E2E, RBAC, Concurrency, Security & Stress Suite', 
       });
     }
   });
+
+  await t.test('7. Security hardening: WA CRM auth, Order IDOR viewToken, Upload magic bytes & Shipping PIN estimator', async () => {
+    // 7a. WA CRM endpoints locked behind Admin RBAC
+    assert.equal((await fetch(`${WEB_BASE}/api/wa/settings`)).status, 401);
+    assert.equal((await fetch(`${WEB_BASE}/api/admin/wa/contacts`)).status, 401);
+    const waAdminRes = await fetch(`${WEB_BASE}/api/admin/wa/settings`, { headers: adminHeader });
+    assert.equal(waAdminRes.status, 200);
+    const waCfg = await waAdminRes.json();
+    assert.equal(waCfg.meta?.hasSecret, false);
+    assert.equal(waAdminRes.headers.get('x-frame-options'), 'DENY');
+
+    // 7b. Showcases index & create require admin
+    assert.equal((await fetch(`${WEB_BASE}/api/showcases`)).status, 401);
+    assert.equal(
+      (await fetch(`${WEB_BASE}/api/showcases`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: 'Rogue', items: [] }),
+      })).status,
+      401
+    );
+
+    // 7c. Order IDOR protection via viewToken
+    const createOrderRes = await fetch(`${WEB_BASE}/api/orders`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Idempotency-Key': `idor-${Date.now()}` },
+      body: JSON.stringify({
+        items: [{ productId: 'p-mug', qty: 2, selections: {} }],
+        address: { name: 'IDOR Check', phone: '9876543211', email: 'idor@example.com', line1: 'Line 1', city: 'Jaipur', state: 'Rajasthan', pincode: '302001' },
+        paymentMethod: 'cod',
+      }),
+    });
+    assert.equal(createOrderRes.status, 200);
+    const created = await createOrderRes.json();
+    assert.ok(created.order?.id);
+    assert.ok(created.order?.viewToken);
+
+    assert.equal((await fetch(`${WEB_BASE}/api/orders/${created.order.id}`)).status, 403);
+    assert.equal((await fetch(`${WEB_BASE}/api/orders/${created.order.id}?k=wrong-token`)).status, 403);
+    assert.equal((await fetch(`${WEB_BASE}/api/orders/${created.order.id}?k=${created.order.viewToken}`)).status, 200);
+    assert.equal((await fetch(`${WEB_BASE}/api/orders/${created.order.id}`, { headers: adminHeader })).status, 200);
+
+    // 7d. Upload magic-byte verification & SVG XSS sanitization
+    const spoofForm = new FormData();
+    spoofForm.append('file', new Blob(['#!/bin/sh\necho pwned'], { type: 'image/png' }), 'spoof.png');
+    const spoofRes = await fetch(`${WEB_BASE}/api/uploads`, { method: 'POST', body: spoofForm });
+    assert.equal(spoofRes.status, 400);
+
+    const pngHeader = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
+    const validForm = new FormData();
+    validForm.append('file', new Blob([pngHeader], { type: 'image/png' }), 'valid.png');
+    const validRes = await fetch(`${WEB_BASE}/api/uploads`, { method: 'POST', body: validForm });
+    assert.equal(validRes.status, 200);
+    const validData = await validRes.json();
+    const validPath = path.join(WEBSITE_BACKEND_DIR, 'uploads', path.basename(validData.url));
+    if (fs.existsSync(validPath)) fs.unlinkSync(validPath);
+
+    const svgForm = new FormData();
+    svgForm.append('file', new Blob(['<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script><rect width="10" height="10"/></svg>'], { type: 'image/svg+xml' }), 'badge.svg');
+    const svgRes = await fetch(`${WEB_BASE}/api/uploads`, { method: 'POST', body: svgForm });
+    assert.equal(svgRes.status, 200);
+    const svgData = await svgRes.json();
+    const svgPath = path.join(WEBSITE_BACKEND_DIR, 'uploads', path.basename(svgData.url));
+    const svgText = fs.readFileSync(svgPath, 'utf8');
+    assert.equal(/<script/i.test(svgText), false);
+    if (fs.existsSync(svgPath)) fs.unlinkSync(svgPath);
+
+    // 7e. Shipping PIN estimator
+    const badPin = await fetch(`${WEB_BASE}/api/shipping/estimate?pincode=0000&subtotal=300`);
+    assert.equal(badPin.status, 400);
+    const rjPin = await (await fetch(`${WEB_BASE}/api/shipping/estimate?pincode=302001&subtotal=300`)).json();
+    assert.equal(rjPin.state, 'Rajasthan');
+    assert.equal(rjPin.freeShipping, false);
+    assert.equal(rjPin.fee, 49);
+    assert.equal(rjPin.codAvailable, true);
+    const freePin = await (await fetch(`${WEB_BASE}/api/shipping/estimate?pincode=400001&subtotal=2500`)).json();
+    assert.equal(freePin.state, 'Maharashtra');
+    assert.equal(freePin.freeShipping, true);
+    assert.equal(freePin.fee, 0);
+  });
 });
