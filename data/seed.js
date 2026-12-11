@@ -384,7 +384,7 @@ export function buildSeed() {
   const now = new Date().toISOString();
   return {
     settings: { ...DEFAULT_SETTINGS },
-    categories: [...CATEGORIES, ...GIFT_CATEGORIES].map((c, i) => ({ ...c, image: c.image || CATEGORY_IMAGES[c.id] || '', order: i, active: true, createdAt: now })),
+    categories: [...GIFT_CATEGORIES, ...CATEGORIES].map((c, i) => ({ ...c, image: c.image || CATEGORY_IMAGES[c.id] || '', order: i, active: true, createdAt: now })),
     pages: PAGES.map((pg, i) => ({ ...pg, order: i, createdAt: now, updatedAt: now })),
     products: [...PRODUCTS, ...GIFT_PRODUCTS].map((p, i) => withWholesale({ ...p, images: p.images?.length ? p.images : PRODUCT_IMAGES[p.id] || [], sku: p.sku || `KP-${String(i + 1).padStart(3, '0')}`, createdAt: now })),
     admins: [

@@ -497,6 +497,9 @@ r.put('/settings', managerOnly, (req, res) => {
       trustItems: [6, { icon: 30, text: 80 }, 'text'],
       capabilities: [8, { icon: 30, title: 80, text: 300 }, 'title'],
       showkaseStats: [6, { title: 40, text: 80 }, 'title'],
+      heroSlides: [8, { eyebrow: 60, title: 120, text: 300, image: 500, imageAlt: 200, ctaLabel: 40, ctaHref: 240, code: 30, bg: 20 }, 'title'],
+      heroSideBanners: [2, { eyebrow: 60, title: 80, image: 500, imageAlt: 200, href: 240, bg: 20 }, 'title'],
+      budgets: [6, { label: 40, max: 10 }, 'label'],
     };
     for (const [key, [max, fields, required]] of Object.entries(LISTS)) {
       if (!Array.isArray(h[key])) continue;

@@ -1,13 +1,39 @@
-// Gift catalogue imported from konceptkart.com (December 2026): names, prices, MRPs and photos as published there.
+// Gift catalogue imported from konceptkart.com (December 2026): names, prices and MRPs as published there.
 // Used by the seed for new databases and by a one-time migration in lib/db.js for existing ones.
 // After that, every category and product here is edited in the admin panel like any other.
 
-const KK = (path) => `https://konceptkart.com/wp-content/uploads/${path}`;
+// Photos were copied from konceptkart.com into uploads/stock (WebP, max 1200px) so the store does not depend on that site.
+export const KK_IMAGE_MAP = {
+  'https://konceptkart.com/wp-content/uploads/2025/02/1-11-scaled.jpg': '/uploads/stock/kk-1-11-scaled.webp',
+  'https://konceptkart.com/wp-content/uploads/2025/02/1-4-scaled-2.jpg': '/uploads/stock/kk-1-4-scaled-2.webp',
+  'https://konceptkart.com/wp-content/uploads/2025/02/1-scaled-2.jpeg': '/uploads/stock/kk-1-scaled-2.webp',
+  'https://konceptkart.com/wp-content/uploads/2025/02/11-11-1.jpg': '/uploads/stock/kk-11-11-1.webp',
+  'https://konceptkart.com/wp-content/uploads/2025/02/11-4.jpg': '/uploads/stock/kk-11-4.webp',
+  'https://konceptkart.com/wp-content/uploads/2025/02/16803536416x9_thumb_a.jpg': '/uploads/stock/kk-16803536416x9-thumb-a.webp',
+  'https://konceptkart.com/wp-content/uploads/2025/02/16804170969x12_thumb_a.jpg': '/uploads/stock/kk-16804170969x12-thumb-a.webp',
+  'https://konceptkart.com/wp-content/uploads/2025/02/18-3-scaled.jpg': '/uploads/stock/kk-18-3-scaled.webp',
+  'https://konceptkart.com/wp-content/uploads/2025/02/23-4.jpg': '/uploads/stock/kk-23-4.webp',
+  'https://konceptkart.com/wp-content/uploads/2025/02/9-5.jpg': '/uploads/stock/kk-9-5.webp',
+  'https://konceptkart.com/wp-content/uploads/2025/02/BLACK-4-scaled.jpg': '/uploads/stock/kk-black-4-scaled.webp',
+  'https://konceptkart.com/wp-content/uploads/2025/02/D-162-1.jpg': '/uploads/stock/kk-d-162-1.webp',
+  'https://konceptkart.com/wp-content/uploads/2025/02/D-196-1-1.jpg': '/uploads/stock/kk-d-196-1-1.webp',
+  'https://konceptkart.com/wp-content/uploads/2025/02/IMG-20230130-WA0063-1.jpg': '/uploads/stock/kk-img-20230130-wa0063-1.webp',
+  'https://konceptkart.com/wp-content/uploads/2025/02/IMG-20240422-WA0082-1.jpg': '/uploads/stock/kk-img-20240422-wa0082-1.webp',
+  'https://konceptkart.com/wp-content/uploads/2025/02/IMG-20240422-WA0083-1.jpg': '/uploads/stock/kk-img-20240422-wa0083-1.webp',
+  'https://konceptkart.com/wp-content/uploads/2025/02/IMG-20250206-WA0110-1.jpg': '/uploads/stock/kk-img-20250206-wa0110-1.webp',
+  'https://konceptkart.com/wp-content/uploads/2025/02/RED-3-scaled.jpg': '/uploads/stock/kk-red-3-scaled.webp',
+  'https://konceptkart.com/wp-content/uploads/2025/03/1-185.jpg': '/uploads/stock/kk-1-185.webp',
+  'https://konceptkart.com/wp-content/uploads/2025/03/1-57.jpg': '/uploads/stock/kk-1-57.webp',
+  'https://konceptkart.com/wp-content/uploads/2025/03/2-171.jpg': '/uploads/stock/kk-2-171.webp',
+  'https://konceptkart.com/wp-content/uploads/2025/03/2-45.jpg': '/uploads/stock/kk-2-45.webp',
+  'https://konceptkart.com/wp-content/uploads/2025/03/3-172.jpg': '/uploads/stock/kk-3-172.webp',
+  'https://konceptkart.com/wp-content/uploads/2025/03/3-45.jpg': '/uploads/stock/kk-3-45.webp'
+};
 const tier = (price) => [{ min: 1, price }];
 
 export const GIFT_CATEGORIES = [
-  { id: 'cat-personalised', slug: 'personalised-gifts', name: 'Personalised Gifts', art: 'kit', tint: '#F3E6E9', blurb: 'Photo cushions, name necklaces, frames and clocks.', image: KK('2025/02/1-11-scaled.jpg') },
-  { id: 'cat-hampers', slug: 'gift-hampers', name: 'Gift Hampers', art: 'kit', tint: '#F1E9DC', blurb: "Ready men's and women's gift hampers.", image: KK('2025/02/IMG-20240422-WA0082-1.jpg') },
+  { id: 'cat-personalised', slug: 'personalised-gifts', name: 'Personalised Gifts', art: 'kit', tint: '#F3E6E9', blurb: 'Photo cushions, name necklaces, frames and clocks.', image: '/uploads/stock/kk-1-11-scaled.webp' },
+  { id: 'cat-hampers', slug: 'gift-hampers', name: 'Gift Hampers', art: 'kit', tint: '#F1E9DC', blurb: "Ready men's and women's gift hampers.", image: '/uploads/stock/kk-img-20240422-wa0082-1.webp' },
 ];
 
 const G = (o) => ({
@@ -34,7 +60,7 @@ export const GIFT_PRODUCTS = [
     description: "A ready men's gift hamper with a wallet, keychain, pen, mug and bottle, each of which can carry his name, plus a Fogg perfume and a chocolate set. Gift wrapping is available.",
     highlights: ['Wallet, keychain, pen, mug and bottle', 'Name on each item (optional)', 'Includes Fogg perfume and a chocolate set', 'Gift wrap available'],
     tiers: tier(1899), mrp: 5398, featured: true, badge: 'Bestseller',
-    images: [KK('2025/02/IMG-20240422-WA0082-1.jpg'), KK('2025/02/IMG-20240422-WA0083-1.jpg')],
+    images: ['/uploads/stock/kk-img-20240422-wa0082-1.webp', '/uploads/stock/kk-img-20240422-wa0083-1.webp'],
   }),
   G({
     id: 'p-kk-womens-hamper', slug: 'classic-womens-gift-hamper', name: "Classic Women's Gift Hamper 2.0", categoryId: 'cat-hampers', art: 'kit', tint: '#F3E6E9',
@@ -42,7 +68,7 @@ export const GIFT_PRODUCTS = [
     description: "A ready women's gift hamper with a trifold clutch, keychains, pen, diary and bottle, each of which can carry her name, plus a Fogg perfume, Dark Fantasy and a rose chocolate.",
     highlights: ['Trifold clutch, keychains, pen, diary and bottle', 'Name on each item (optional)', 'Includes Fogg perfume and chocolates', 'Gift wrap available'],
     tiers: tier(1849), mrp: 5198, featured: true,
-    images: [KK('2025/02/IMG-20230130-WA0063-1.jpg')],
+    images: ['/uploads/stock/kk-img-20230130-wa0063-1.webp'],
   }),
 
   // ---------- Personalised gifts ----------
@@ -52,7 +78,7 @@ export const GIFT_PRODUCTS = [
     description: 'Upload a front and a back photo and we print them edge to edge on a soft cushion. A warm gift for birthdays, anniversaries and new homes.',
     highlights: ['Photos printed on both sides', 'Soft fabric', 'Upload JPG, PNG or PDF'],
     tiers: tier(699), mrp: 1998, featured: true, badge: 'Bestseller',
-    images: [KK('2025/02/1-11-scaled.jpg')],
+    images: ['/uploads/stock/kk-1-11-scaled.webp'],
   }),
   G({
     id: 'p-kk-name-necklace', slug: 'heart-crown-name-necklace', name: 'Heart & Crown Name Necklace', categoryId: 'cat-personalised', art: 'kit', tint: '#F1E9DC',
@@ -60,7 +86,7 @@ export const GIFT_PRODUCTS = [
     description: 'A royal heart-and-crown pendant, custom engraved with the name, date or short message you choose.',
     highlights: ['Heart with crown design', 'Engraved name, date or message', 'Arrives gift ready'],
     tiers: tier(299), mrp: 1198, featured: true,
-    images: [KK('2025/02/IMG-20250206-WA0110-1.jpg')],
+    images: ['/uploads/stock/kk-img-20250206-wa0110-1.webp'],
   }),
   G({
     id: 'p-kk-flower-tote', slug: 'custom-initial-flower-tote-bag', name: 'Custom Initial Flower Tote Bag', categoryId: 'cat-personalised', art: 'bag', tint: '#E9E3D7',
@@ -68,7 +94,7 @@ export const GIFT_PRODUCTS = [
     description: 'A floral tote bag printed with the initial of your choice. Everyday useful and easy to gift.',
     highlights: ['Floral design', 'Choose any initial'],
     tiers: tier(349), mrp: 998,
-    images: [KK('2025/02/23-4.jpg')],
+    images: ['/uploads/stock/kk-23-4.webp'],
   }),
   G({
     id: 'p-kk-floral-frame', slug: 'heart-floral-calendar-birthday-photo-frame', name: 'Heart Floral Calendar Birthday Photo Frame', categoryId: 'cat-personalised', art: 'poster', tint: '#2B2B2B',
@@ -77,7 +103,7 @@ export const GIFT_PRODUCTS = [
     highlights: ['Holds 18 photos', 'Birthday calendar design'],
     tiers: tier(799),
     options: [{ name: 'Size', values: [{ label: '12" × 18"', add: 0 }, { label: '20" × 30"', add: 1700 }] }],
-    images: [KK('2025/02/18-3-scaled.jpg')],
+    images: ['/uploads/stock/kk-18-3-scaled.webp'],
   }),
   G({
     id: 'p-kk-acrylic-6x9', slug: 'acrylic-photo-print-6x9', name: 'Acrylic Photo Print 6×9 in (5 mm)', categoryId: 'cat-personalised', art: 'poster', tint: '#E3E6EF',
@@ -85,7 +111,7 @@ export const GIFT_PRODUCTS = [
     description: 'Your photo printed on 5 mm thick acrylic, 6×9 inches, with a table stand and wall-hanging option.',
     highlights: ['6 × 9 inches', '5 mm thick acrylic', 'Wall hanging and table stand'],
     tiers: tier(649), mrp: 1798,
-    images: [KK('2025/02/16803536416x9_thumb_a.jpg')],
+    images: ['/uploads/stock/kk-16803536416x9-thumb-a.webp'],
   }),
   G({
     id: 'p-kk-acrylic-9x12', slug: 'acrylic-photo-print-9x12', name: 'Acrylic Photo Print 9×12 in (5 mm)', categoryId: 'cat-personalised', art: 'poster', tint: '#E3E6EF',
@@ -93,7 +119,7 @@ export const GIFT_PRODUCTS = [
     description: 'Your photo printed on 5 mm thick acrylic, 9×12 inches, with a table stand and wall-hanging option.',
     highlights: ['9 × 12 inches', '5 mm thick acrylic', 'Table stand with wall hanging'],
     tiers: tier(899), mrp: 2598,
-    images: [KK('2025/02/16804170969x12_thumb_a.jpg')],
+    images: ['/uploads/stock/kk-16804170969x12-thumb-a.webp'],
   }),
   G({
     id: 'p-kk-cutout-clock', slug: 'bespoke-customised-cutout-clock', name: 'Bespoke Customised Cutout Clock', categoryId: 'cat-personalised', art: 'poster', tint: '#F0E9DA',
@@ -102,7 +128,7 @@ export const GIFT_PRODUCTS = [
     highlights: ['Uses 10 of your photos', 'Handmade cutout design'],
     tiers: tier(1049),
     options: [{ name: 'Size', values: [{ label: '12" × 18"', add: 0 }, { label: '20" × 30"', add: 1850 }] }],
-    images: [KK('2025/02/9-5.jpg')],
+    images: ['/uploads/stock/kk-9-5.webp'],
   }),
   G({
     id: 'p-kk-round-clock', slug: 'creative-customised-cutout-clock', name: 'Creative Customised Cutout Clock', categoryId: 'cat-personalised', art: 'poster', tint: '#F0E9DA',
@@ -111,7 +137,7 @@ export const GIFT_PRODUCTS = [
     highlights: ['Uses 13 of your photos', 'Handmade finish'],
     tiers: tier(1299),
     options: [{ name: 'Size', values: [{ label: '16" × 16"', add: 0 }, { label: '24" × 24"', add: 1600 }] }],
-    images: [KK('2025/02/11-4.jpg')],
+    images: ['/uploads/stock/kk-11-4.webp'],
   }),
 
   // ---------- Drinkware ----------
@@ -121,7 +147,7 @@ export const GIFT_PRODUCTS = [
     description: 'A double-walled insulated coffee tumbler with a spill-proof lid, personalised with a name or logo.',
     highlights: ['Double-walled insulation', 'Spill-proof lid', 'Name or logo'],
     tiers: tier(399), mrp: 1198, featured: true,
-    images: [KK('2025/02/1-scaled-2.jpeg')],
+    images: ['/uploads/stock/kk-1-scaled-2.webp'],
   }),
   G({
     id: 'p-kk-steel-bottle', slug: 'stainless-steel-water-bottle-750ml', name: '750 ml Stainless Steel Water Bottle', categoryId: 'cat-drinkware', art: 'bottle', tint: '#E1E7EC',
@@ -129,7 +155,7 @@ export const GIFT_PRODUCTS = [
     description: 'A 750 ml stainless steel bottle that keeps drinks hot or cold, with a leakproof lid. Personalise it with a name or logo.',
     highlights: ['750 ml', 'Stainless steel', 'Leakproof', 'Name or logo'],
     tiers: tier(299), mrp: 1298, corporate: true,
-    images: [KK('2025/02/1-4-scaled-2.jpg')],
+    images: ['/uploads/stock/kk-1-4-scaled-2.webp'],
   }),
 
   // ---------- Corporate gifts ----------
@@ -139,7 +165,7 @@ export const GIFT_PRODUCTS = [
     description: 'A wood-finish rollerball pen with a magnetic cap. Engrave a name, message or logo for a gift that gets used every day.',
     highlights: ['Wood finish', 'Magnetic cap', 'Engraved name, message or logo'],
     tiers: tier(399), mrp: 1198, corporate: true,
-    images: [KK('2025/02/11-11-1.jpg')],
+    images: ['/uploads/stock/kk-11-11-1.webp'],
   }),
   G({
     id: 'p-kk-a5-notebook', slug: 'a5-notebook-192-pages', name: 'A5 Notebook, 192 Pages (Non-dated)', categoryId: 'cat-gifts', art: 'diary', tint: '#E4E9E4',
@@ -147,7 +173,7 @@ export const GIFT_PRODUCTS = [
     description: 'An A5 non-dated notebook with 192 pages of smooth paper for notes, plans and sketches. Add your logo for corporate gifting.',
     highlights: ['A5 size', '192 pages', 'Non-dated'],
     tiers: tier(255), mrp: 510, corporate: true, quantities: [1, 10, 25, 50, 100],
-    images: [KK('2025/02/D-196-1-1.jpg')],
+    images: ['/uploads/stock/kk-d-196-1-1.webp'],
   }),
   G({
     id: 'p-kk-peridot-notebook', slug: 'black-peridot-a5-notebook', name: 'Black Peridot A5 Notebook, 192 Pages', categoryId: 'cat-gifts', art: 'diary', tint: '#2B2B2B',
@@ -155,7 +181,7 @@ export const GIFT_PRODUCTS = [
     description: 'A black A5 notebook with peridot-coloured accents and 192 non-dated pages. A smart corporate gift.',
     highlights: ['A5 size', '192 non-dated pages', 'Black cover with peridot accents'],
     tiers: tier(420), mrp: 840, corporate: true, quantities: [1, 10, 25, 50, 100],
-    images: [KK('2025/02/D-162-1.jpg')],
+    images: ['/uploads/stock/kk-d-162-1.webp'],
   }),
 
   // ---------- Apparel ----------
@@ -167,7 +193,7 @@ export const GIFT_PRODUCTS = [
     tiers: tier(999), mrp: 2596,
     options: [{ name: 'Colour', values: [{ label: 'Black', add: 0, hex: '#1C1C1C' }, { label: 'Navy Blue', add: 0, hex: '#1F2E4D' }, { label: 'Red', add: 0, hex: '#C8242F' }] }],
     sizes: ['S', 'M', 'L', 'XL', '2XL'],
-    images: [KK('2025/03/1-57.jpg'), KK('2025/03/2-45.jpg'), KK('2025/03/3-45.jpg')],
+    images: ['/uploads/stock/kk-1-57.webp', '/uploads/stock/kk-2-45.webp', '/uploads/stock/kk-3-45.webp'],
   }),
   G({
     id: 'p-kk-freedom-tee', slug: 'freedom-statement-unisex-t-shirt', name: 'Freedom Statement Unisex T-Shirt', categoryId: 'cat-apparel', art: 'tshirt', tint: '#DDE6EC',
@@ -177,7 +203,7 @@ export const GIFT_PRODUCTS = [
     tiers: tier(499), mrp: 1398,
     options: [{ name: 'Colour', values: [{ label: 'Light Blue', add: 0 }, { label: 'Mustard Yellow', add: 0, hex: '#D9A21B' }, { label: 'Sea Green', add: 0 }] }],
     sizes: ['XS', 'S', 'M', 'L', 'XL', '2XL', '3XL', '4XL', '5XL'],
-    images: [KK('2025/03/1-185.jpg'), KK('2025/03/2-171.jpg'), KK('2025/03/3-172.jpg')],
+    images: ['/uploads/stock/kk-1-185.webp', '/uploads/stock/kk-2-171.webp', '/uploads/stock/kk-3-172.webp'],
   }),
   G({
     id: 'p-kk-black-cap', slug: 'unisex-black-cotton-cap', name: 'Unisex Black Cotton Cap', categoryId: 'cat-apparel', art: 'cap', tint: '#2B2B2B',
@@ -185,7 +211,7 @@ export const GIFT_PRODUCTS = [
     description: 'A breathable all-black cotton cap with an adjustable strap, for everyday or sporty wear. Add a logo for teams.',
     highlights: ['Cotton', 'Adjustable strap', 'Unisex'],
     tiers: tier(149), mrp: 598, quantities: [1, 10, 25, 50],
-    images: [KK('2025/02/BLACK-4-scaled.jpg')],
+    images: ['/uploads/stock/kk-black-4-scaled.webp'],
   }),
   G({
     id: 'p-kk-red-cap', slug: 'unisex-red-cotton-cap', name: 'Unisex Red Cotton Cap', categoryId: 'cat-apparel', art: 'cap', tint: '#EFE4E1',
@@ -193,12 +219,32 @@ export const GIFT_PRODUCTS = [
     description: 'A lightweight, breathable red cotton cap with an adjustable fit, for daily wear, workouts or outings.',
     highlights: ['Cotton', 'Lightweight and breathable', 'Adjustable fit'],
     tiers: tier(149), mrp: 598, quantities: [1, 10, 25, 50],
-    images: [KK('2025/02/RED-3-scaled.jpg')],
+    images: ['/uploads/stock/kk-red-3-scaled.webp'],
   }),
 ];
 
 // Home page section copy that points at this catalogue. Merged into settings.home and edited in Admin > Storefront.
 export const GIFT_HOME = {
+  // ---------- Hero: category circles, banner slider, side banners, shop by budget ----------
+  categoryStripTitle: 'Shop by category',
+  heroSlides: [
+    { eyebrow: 'Personalised gifts', title: 'Gifts that speak your heart', text: 'Photo cushions, name necklaces, frames and clocks, made with your name or photo. From ₹299.', image: '/uploads/stock/kk-1-11-scaled.webp', imageAlt: 'Custom full print photo cushion', ctaLabel: 'Shop personalised gifts', ctaHref: '/category/personalised-gifts', code: 'WELCOME10', bg: '#F3E6E9' },
+    { eyebrow: 'Gift hampers', title: 'Hampers with their name on every item', text: "Ready men's and women's hampers with a wallet, pen, bottle and more. From ₹1,849.", image: '/uploads/stock/kk-img-20240422-wa0082-1.webp', imageAlt: "Exclusive men's gift hamper", ctaLabel: 'Shop gift hampers', ctaHref: '/category/gift-hampers', code: '', bg: '#F1E9DC' },
+    { eyebrow: 'Photo frames & clocks', title: 'Turn your photos into décor', text: 'Acrylic photo prints, birthday photo frames and handmade cutout clocks.', image: '/uploads/stock/kk-9-5.webp', imageAlt: 'Customised cutout photo clock', ctaLabel: 'Shop photo gifts', ctaHref: '/products?q=photo', code: '', bg: '#E8EEF3' },
+    { eyebrow: 'Corporate gifting', title: 'Welcome kits & client gifts in bulk', text: 'Notebooks, engraved pens, bottles and hampers with your logo, plus a GST invoice.', image: '/uploads/stock/kk-11-11-1.webp', imageAlt: 'Engraved wood magnetic roller pen', ctaLabel: 'Get a bulk quote', ctaHref: '/business#quote', code: '', bg: '#E4E9E4' },
+  ],
+  heroSideBanners: [
+    { eyebrow: 'For couples', title: 'Matching couple T-shirts', image: '/uploads/stock/kk-1-57.webp', imageAlt: 'Perfect pair teddy couple T-shirt', href: '/products?q=couple', bg: '#F3E6E9' },
+    { eyebrow: 'Under ₹399', title: 'Tumbler mugs & bottles', image: '/uploads/stock/kk-1-scaled-2.webp', imageAlt: 'Premium tumbler mug', href: '/category/drinkware', bg: '#F0E9DA' },
+  ],
+  budgetTitle: 'Shop by budget',
+  budgets: [
+    { label: 'Under ₹299', max: '299' },
+    { label: 'Under ₹499', max: '499' },
+    { label: 'Under ₹999', max: '999' },
+    { label: 'Under ₹1,999', max: '1999' },
+  ],
+
   giftEyebrow: 'Gifts that speak your heart',
   giftTitle: 'Personalised gifts for every person on your list',
   giftText: 'Add a name, a photo or your logo. One piece for someone special, or hundreds for your team.',

@@ -88,7 +88,10 @@ r.get('/products', async (req, res) => {
       return terms.every((t) => hay.includes(t) || hay.includes(t.replace(/s$/, '')));
     });
   }
-  const out = list.map((p) => withMeta(p, req.user));
+  let out = list.map((p) => withMeta(p, req.user));
+  // Budget filter: price of the smallest order you can place (unit price × minimum quantity).
+  const max = Number(req.query.max);
+  if (max > 0) out = out.filter((p) => p.startingAt * (p.minQty || 1) <= max);
   if (sort === 'price-asc') out.sort((a, b) => a.lowestUnit - b.lowestUnit);
   if (sort === 'price-desc') out.sort((a, b) => b.lowestUnit - a.lowestUnit);
   if (sort === 'popular') out.sort((a, b) => b.reviews - a.reviews || Number(b.featured) - Number(a.featured));
