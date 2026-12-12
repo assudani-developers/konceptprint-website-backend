@@ -504,7 +504,7 @@ r.get('/settings', (_req, res) => {
   res.json({ ...s, seoGuides: seoContent.guides, seoSolutions: seoContent.solutions });
 });
 r.put('/settings', managerOnly, async (req, res) => {
-  const text = ['logo', 'logoAlt', 'favicon', 'storeName', 'tagline', 'phone', 'whatsapp', 'email', 'address', 'announcement', 'announcementCode', 'offerPopupBadge', 'offerPopupTitle', 'offerPopupSubtitle', 'offerPopupCode', 'offerPopupCtaLabel', 'offerPopupCtaHref', 'offerPopupImage', 'offerPopupImageAlt', 'instagram', 'facebook', 'linkedin', 'gstin', 'invoicePrefix', 'defaultHsn', 'bankDetails', 'upiId', 'returnPolicy', 'storeState', 'legalName', 'grievanceName', 'grievanceEmail', 'grievancePhone', 'policyUpdated', 'maintenanceMessage', 'youtube', 'twitter', 'pinterest', 'gaId', 'gtmId', 'metaPixelId', 'googleVerification', 'bingVerification', 'brandColor', 'accentColor', 'headerCtaLabel', 'headerCtaHref', 'footerAbout', 'copyrightText', 'whatsappButtonText'];
+  const text = ['logo', 'logoAlt', 'favicon', 'storeName', 'tagline', 'phone', 'whatsapp', 'email', 'address', 'announcement', 'announcementCode', 'offerPopupBadge', 'offerPopupTitle', 'offerPopupSubtitle', 'offerPopupCode', 'offerPopupCtaLabel', 'offerPopupCtaHref', 'offerPopupImage', 'offerPopupImageAlt', 'offerPopupExpiresAt', 'instagram', 'facebook', 'linkedin', 'gstin', 'invoicePrefix', 'defaultHsn', 'bankDetails', 'upiId', 'returnPolicy', 'storeState', 'legalName', 'grievanceName', 'grievanceEmail', 'grievancePhone', 'policyUpdated', 'maintenanceMessage', 'youtube', 'twitter', 'pinterest', 'gaId', 'gtmId', 'metaPixelId', 'googleVerification', 'bingVerification', 'brandColor', 'accentColor', 'headerCtaLabel', 'headerCtaHref', 'footerAbout', 'copyrightText', 'whatsappButtonText'];
   const numeric = ['gstRate', 'freeShippingAbove', 'shippingFee', 'businessDiscount', 'resellerDiscount', 'bulkQuoteMin', 'codFee', 'codMaxOrder', 'codAdvancePct', 'prepaidDiscountPct', 'unpaidCancelMinutes', 'abandonedAfterMinutes'];
   const patch = {};
   for (const k of text) if (k in req.body) patch[k] = str(req.body[k], 500);
@@ -546,9 +546,9 @@ r.put('/settings', managerOnly, async (req, res) => {
       trustItems: [6, { icon: 30, text: 80 }, 'text'],
       capabilities: [8, { icon: 30, title: 80, text: 300 }, 'title'],
       showkaseStats: [6, { title: 40, text: 80 }, 'title'],
-      heroSlides: [8, { eyebrow: 60, title: 120, text: 300, image: 500, imageAlt: 200, ctaLabel: 40, ctaHref: 240, code: 30, bg: 20, theme: 20 }, 'title'],
-      heroSideBanners: [2, { eyebrow: 60, title: 80, image: 500, imageAlt: 200, href: 240, bg: 20 }, 'title'],
-      varietyCards: [10, { title: 60, sub: 120, href: 240, image: 500, tint: 40, badge: 30 }, 'title'],
+      heroSlides: [8, { eyebrow: 60, title: 120, text: 300, image: 500, imageAlt: 200, ctaLabel: 40, ctaHref: 240, code: 30, bg: 20, theme: 20, expiresAt: 30 }, 'title'],
+      heroSideBanners: [2, { eyebrow: 60, title: 80, image: 500, imageAlt: 200, href: 240, bg: 20, expiresAt: 30 }, 'title'],
+      varietyCards: [10, { title: 60, sub: 120, href: 240, image: 500, tint: 40, badge: 30, expiresAt: 30 }, 'title'],
       budgets: [6, { label: 40, max: 10 }, 'label'],
     };
     for (const [key, [max, fields, required]] of Object.entries(LISTS)) {
@@ -570,6 +570,7 @@ r.put('/settings', managerOnly, async (req, res) => {
       ctaHref: str(o.ctaHref, 240) || '/products',
       image: str(o.image, 500),
       imageAlt: str(o.imageAlt, 200),
+      expiresAt: str(o.expiresAt, 30),
     }));
   }
   if (req.body.seo && typeof req.body.seo === 'object') {
