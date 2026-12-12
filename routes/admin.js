@@ -9,6 +9,7 @@ import { adjustStock } from '../lib/stock.js';
 import { rateLimit } from '../lib/rateLimit.js';
 import { notifyCustomer } from '../lib/notify.js';
 import plus from './adminPlus.js';
+import content from './adminContent.js';
 import { upload, UPLOAD_DIR } from './uploads.js';
 import { ORDER_STATUSES, restoreStock } from './orders.js';
 import { QUOTE_STATUSES } from './quotes.js';
@@ -123,8 +124,28 @@ r.get('/stats', (_req, res) => {
 const tierList = (list) => list.map((t) => ({ min: Math.max(1, Number(t.min) || 1), price: Math.max(0, Number(t.price) || 0) })).sort((a, c) => a.min - c.min);
 const productFields = (b) => {
   const out = {};
-  for (const k of ['name', 'slug', 'categoryId', 'art', 'tint', 'short', 'description', 'turnaround', 'badge', 'unitLabel', 'sku', 'metaTitle', 'metaDescription', 'hsn', 'vendor', 'barcode']) if (k in b) out[k] = str(b[k], 3000);
-  for (const k of ['active', 'featured', 'corporate', 'trackStock', 'blankEnabled']) if (k in b) out[k] = !!b[k];
+  for (const k of ['name', 'slug', 'categoryId', 'art', 'tint', 'short', 'description', 'turnaround', 'badge', 'unitLabel', 'sku', 'metaTitle', 'metaDescription', 'hsn', 'vendor', 'barcode', 'brand', 'sizeGuideId', 'videoUrl', 'personalisationNote']) if (k in b) out[k] = str(b[k], 3000);
+  for (const k of ['relatedIds', 'fbtIds']) if (Array.isArray(b[k])) out[k] = b[k].map((x) => str(x, 60)).filter(Boolean).slice(0, 12);
+  if (Array.isArray(b.specs)) out.specs = b.specs.filter((x) => x && str(x.label) && str(x.value)).slice(0, 30).map((x) => ({ label: str(x.label, 60), value: str(x.value, 200) }));
+  if (Array.isArray(b.customFields)) {
+    // Dropdown choices may carry their own price: "Yes | 50, No".
+    const choiceList = (f) => (Array.isArray(f.options) ? f.options : String(f.options || '').split(','))
+      .map((o) => { const [lbl, pr] = String(o).split('|'); return { label: str(lbl, 60), add: Math.max(0, Number(pr) || 0) }; })
+      .filter((o) => o.label).slice(0, 30);
+    out.customFields = b.customFields.filter((f) => f && str(f.label)).slice(0, 10).map((f, i) => ({
+      prices: Object.fromEntries(choiceList(f).filter((o) => o.add > 0).map((o) => [o.label, o.add])),
+      key: slugify(f.key || f.label) || `field-${i + 1}`,
+      label: str(f.label, 80),
+      type: ['text', 'textarea', 'select', 'date', 'number'].includes(f.type) ? f.type : 'text',
+      required: !!f.required,
+      placeholder: str(f.placeholder, 120),
+      maxLength: Math.min(1000, Math.max(0, Math.floor(Number(f.maxLength) || 0))),
+      options: choiceList(f).map((o) => o.label),
+      add: Math.max(0, Number(f.add) || 0),
+      ...(f.type === 'select' && choiceList(f).some((o) => o.label === str(f.default, 60)) ? { default: str(f.default, 60) } : {}),
+    }));
+  }
+  for (const k of ['active', 'featured', 'corporate', 'trackStock', 'blankEnabled', 'taxInclusive']) if (k in b) out[k] = !!b[k];
   for (const k of ['lowStock', 'costPrice', 'weight', 'mrp']) if (k in b) out[k] = Math.max(0, Number(b[k]) || 0);
   if ('gstRate' in b) out.gstRate = b.gstRate === '' || b.gstRate == null ? null : Math.max(0, Number(b.gstRate) || 0);
   if (Array.isArray(b.blankTiers)) out.blankTiers = tierList(b.blankTiers.filter((t) => t.price !== '' && t.price != null));
@@ -211,7 +232,8 @@ r.get('/categories', (_req, res) => res.json([...col('categories')].sort((a, b) 
 r.post('/categories', (req, res) => {
   const { name, blurb = '', art = 'card', tint = '#EDE7DD' } = req.body;
   if (!name) return res.status(400).json({ error: 'Name is required.' });
-  res.json(insert('categories', { name, slug: slugify(req.body.slug || name), blurb, art, tint, image: req.body.image || '', active: true, order: col('categories').length }));
+  const parentId = col('categories').some((c) => c.id === req.body.parentId) ? req.body.parentId : '';
+  res.json(insert('categories', { name, slug: slugify(req.body.slug || name), blurb, art, tint, image: req.body.image || '', parentId, active: true, order: col('categories').length }));
 });
 r.put('/categories/:id', (req, res) => {
   const patch = {};
@@ -219,11 +241,21 @@ r.put('/categories/:id', (req, res) => {
   if ('slug' in req.body) patch.slug = slugify(req.body.slug);
   if ('active' in req.body) patch.active = !!req.body.active;
   if ('order' in req.body) patch.order = Number(req.body.order) || 0;
+  if ('parentId' in req.body) {
+    // A category cannot sit under itself or under one of its own sub-categories.
+    const pid = String(req.body.parentId || '');
+    let cur = pid; let loop = false;
+    for (let n = 0; cur && n < 20; n += 1) { if (cur === req.params.id) { loop = true; break; } cur = col('categories').find((c) => c.id === cur)?.parentId || ''; }
+    if (loop) return res.status(400).json({ error: 'A category cannot be placed inside itself.' });
+    patch.parentId = col('categories').some((c) => c.id === pid) ? pid : '';
+  }
+  for (const k of ['metaTitle', 'metaDescription', 'description']) if (k in req.body) patch[k] = str(req.body[k], k === 'description' ? 4000 : 320);
   const c = update('categories', req.params.id, patch);
   c ? res.json(c) : res.status(404).json({ error: 'Not found' });
 });
 r.delete('/categories/:id', (req, res) => {
   if (col('products').some((p) => p.categoryId === req.params.id)) return res.status(400).json({ error: 'Move or delete the products in this category first.' });
+  if (col('categories').some((c) => c.parentId === req.params.id)) return res.status(400).json({ error: 'Move its sub-categories first.' });
   res.json({ ok: remove('categories', req.params.id) });
 });
 
@@ -465,12 +497,22 @@ r.delete('/coupons/:id', managerOnly, (req, res) => res.json({ ok: remove('coupo
 // ---------- Settings ----------
 r.get('/settings', (_req, res) => res.json(getSettings()));
 r.put('/settings', managerOnly, (req, res) => {
-  const text = ['logo', 'logoAlt', 'favicon', 'storeName', 'tagline', 'phone', 'whatsapp', 'email', 'address', 'announcement', 'announcementCode', 'offerPopupBadge', 'offerPopupTitle', 'offerPopupSubtitle', 'offerPopupCode', 'offerPopupCtaLabel', 'offerPopupCtaHref', 'offerPopupImage', 'offerPopupImageAlt', 'instagram', 'facebook', 'linkedin', 'gstin', 'invoicePrefix', 'defaultHsn', 'bankDetails', 'upiId', 'returnPolicy', 'storeState', 'legalName', 'grievanceName', 'grievanceEmail', 'grievancePhone', 'policyUpdated', 'maintenanceMessage'];
+  const text = ['logo', 'logoAlt', 'favicon', 'storeName', 'tagline', 'phone', 'whatsapp', 'email', 'address', 'announcement', 'announcementCode', 'offerPopupBadge', 'offerPopupTitle', 'offerPopupSubtitle', 'offerPopupCode', 'offerPopupCtaLabel', 'offerPopupCtaHref', 'offerPopupImage', 'offerPopupImageAlt', 'instagram', 'facebook', 'linkedin', 'gstin', 'invoicePrefix', 'defaultHsn', 'bankDetails', 'upiId', 'returnPolicy', 'storeState', 'legalName', 'grievanceName', 'grievanceEmail', 'grievancePhone', 'policyUpdated', 'maintenanceMessage', 'youtube', 'twitter', 'pinterest', 'gaId', 'gtmId', 'metaPixelId', 'googleVerification', 'bingVerification', 'brandColor', 'accentColor', 'headerCtaLabel', 'headerCtaHref', 'footerAbout', 'copyrightText', 'whatsappButtonText'];
   const numeric = ['gstRate', 'freeShippingAbove', 'shippingFee', 'businessDiscount', 'resellerDiscount', 'bulkQuoteMin', 'codFee', 'codMaxOrder', 'codAdvancePct', 'prepaidDiscountPct', 'unpaidCancelMinutes', 'abandonedAfterMinutes'];
   const patch = {};
   for (const k of text) if (k in req.body) patch[k] = str(req.body[k], 500);
   for (const k of numeric) if (k in req.body) patch[k] = Number(req.body[k]) || 0;
-  for (const k of ['autoApproveReviews', 'codEnabled', 'payAfterProof', 'notifyCustomers', 'retailEnabled', 'businessEnabled', 'resellerEnabled', 'wholesaleEnabled', 'bulkQuotesEnabled', 'reviewsEnabled', 'couponsEnabled', 'maintenanceMode', 'offerPopupEnabled']) if (k in req.body) patch[k] = !!req.body[k];
+  for (const k of ['autoApproveReviews', 'codEnabled', 'payAfterProof', 'notifyCustomers', 'retailEnabled', 'businessEnabled', 'resellerEnabled', 'wholesaleEnabled', 'bulkQuotesEnabled', 'reviewsEnabled', 'couponsEnabled', 'maintenanceMode', 'offerPopupEnabled', 'whatsappButton', 'blogEnabled', 'wishlistEnabled', 'sizeGuidesEnabled']) if (k in req.body) patch[k] = !!req.body[k];
+  if ('customCss' in req.body) patch.customCss = String(req.body.customCss || '').replace(/<\/?style[^>]*>/gi, '').slice(0, 20000);
+  // Menus: header links and footer link columns.
+  const link = (x) => ({ label: str(x.label, 60), href: str(x.href, 240), ...(x.newTab ? { newTab: true } : {}) });
+  if (Array.isArray(req.body.headerLinks)) patch.headerLinks = req.body.headerLinks.filter((x) => x && str(x.label) && str(x.href)).slice(0, 12).map(link);
+  if (Array.isArray(req.body.footerColumns)) {
+    patch.footerColumns = req.body.footerColumns.filter((c) => c && str(c.title)).slice(0, 5).map((c) => ({
+      title: str(c.title, 60),
+      links: (Array.isArray(c.links) ? c.links : []).filter((x) => x && str(x.label) && str(x.href)).slice(0, 12).map(link),
+    }));
+  }
   if (Array.isArray(req.body.shippingZones)) {
     patch.shippingZones = req.body.shippingZones.filter((z) => z.name).slice(0, 20).map((z) => ({
       name: str(z.name, 60), states: (Array.isArray(z.states) ? z.states : String(z.states || '').split(',')).map((x) => str(x, 40)).filter(Boolean),
@@ -632,5 +674,6 @@ r.post('/import-image', async (req, res) => {
 
 r.use('/wa', createWaRouter());
 r.use(plus);
+r.use(content);
 
 export default r;

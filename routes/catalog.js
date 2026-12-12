@@ -10,6 +10,17 @@ import { cacheGet, cacheSet } from '../lib/infra/redisClient.js';
 const r = Router();
 r.use(optionalUser);
 
+// A category plus all of its sub-categories (any depth).
+export function categoryTree(id) {
+  const ids = new Set([id]);
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const c of col('categories')) if (c.parentId && ids.has(c.parentId) && !ids.has(c.id)) { ids.add(c.id); grew = true; }
+  }
+  return ids;
+}
+
 export function ratingFor(productId) {
   const rs = col('reviews').filter((x) => x.productId === productId && x.status === 'approved');
   return { rating: rs.length ? Math.round((rs.reduce((a, x) => a + x.rating, 0) / rs.length) * 10) / 10 : 0, reviews: rs.length };
@@ -21,7 +32,8 @@ export const withMeta = (p, user) => {
   const view = priceView(p, user, settings);
   const priced = { ...p, ...view };
   const sorted = [...view.tiers].sort((a, b) => a.min - b.min);
-  const { resellerTiers, ...pub } = priced;
+  // Purchase cost, stock thresholds and import bookkeeping stay private.
+  const { resellerTiers, costPrice, lowStock, source, sourceId, imageAlts, ...pub } = priced;
   const blankSorted = [...(view.blankTiers || [])].sort((a, b) => a.min - b.min);
   const blank = blankSorted.length
     ? { blankMinQty: blankSorted[0].min, blankFrom: unitPrice(priced, blankSorted.at(-1).min, {}, 'blank'), blankStartingAt: unitPrice(priced, blankSorted[0].min, {}, 'blank') }
@@ -46,7 +58,7 @@ r.get('/settings', async (_req, res) => {
   const cached = await cacheGet('api:settings');
   if (cached) return res.json(cached);
   const s = getSettings();
-  const keys = ['logo', 'logoAlt', 'favicon', 'storeName', 'tagline', 'phone', 'whatsapp', 'email', 'address', 'gstRate', 'freeShippingAbove', 'shippingFee', 'businessDiscount', 'resellerDiscount', 'bulkQuoteMin', 'retailEnabled', 'businessEnabled', 'resellerEnabled', 'wholesaleEnabled', 'bulkQuotesEnabled', 'reviewsEnabled', 'couponsEnabled', 'maintenanceMode', 'maintenanceMessage', 'announcement', 'announcementCode', 'offerPopupEnabled', 'offerPopupBadge', 'offerPopupTitle', 'offerPopupSubtitle', 'offerPopupCode', 'offerPopupCtaLabel', 'offerPopupCtaHref', 'offerPopupImage', 'offerPopupImageAlt', 'offers', 'seo', 'instagram', 'facebook', 'linkedin', 'gstin', 'heroWords', 'stats', 'testimonials', 'upiId', 'bankDetails', 'storeState', 'codEnabled', 'codFee', 'codMaxOrder', 'shippingZones', 'prepaidDiscountPct', 'home', 'legalName', 'grievanceName', 'grievanceEmail', 'grievancePhone', 'policyUpdated'];
+  const keys = ['logo', 'logoAlt', 'favicon', 'storeName', 'tagline', 'phone', 'whatsapp', 'email', 'address', 'gstRate', 'freeShippingAbove', 'shippingFee', 'businessDiscount', 'resellerDiscount', 'bulkQuoteMin', 'retailEnabled', 'businessEnabled', 'resellerEnabled', 'wholesaleEnabled', 'bulkQuotesEnabled', 'reviewsEnabled', 'couponsEnabled', 'maintenanceMode', 'maintenanceMessage', 'announcement', 'announcementCode', 'offerPopupEnabled', 'offerPopupBadge', 'offerPopupTitle', 'offerPopupSubtitle', 'offerPopupCode', 'offerPopupCtaLabel', 'offerPopupCtaHref', 'offerPopupImage', 'offerPopupImageAlt', 'offers', 'seo', 'instagram', 'facebook', 'linkedin', 'gstin', 'heroWords', 'stats', 'testimonials', 'upiId', 'bankDetails', 'storeState', 'codEnabled', 'codFee', 'codMaxOrder', 'shippingZones', 'prepaidDiscountPct', 'home', 'legalName', 'grievanceName', 'grievanceEmail', 'grievancePhone', 'policyUpdated', 'youtube', 'twitter', 'pinterest', 'gaId', 'gtmId', 'metaPixelId', 'googleVerification', 'bingVerification', 'brandColor', 'accentColor', 'customCss', 'headerLinks', 'footerColumns', 'headerCtaLabel', 'headerCtaHref', 'footerAbout', 'copyrightText', 'whatsappButton', 'whatsappButtonText', 'blogEnabled', 'wishlistEnabled', 'sizeGuidesEnabled'];
   const out = Object.fromEntries(keys.map((k) => [k, s[k]]));
   await cacheSet('api:settings', out, 60);
   res.json(out);
@@ -57,7 +69,7 @@ r.get('/categories', async (_req, res) => {
   if (cached) return res.json(cached);
   const products = col('products').filter((p) => p.active);
   const out = col('categories').filter((c) => c.active).sort((a, b) => a.order - b.order)
-    .map((c) => ({ ...c, count: products.filter((p) => p.categoryId === c.id).length }));
+    .map((c) => { const ids = categoryTree(c.id); return { ...c, parentId: c.parentId || '', count: products.filter((p) => ids.has(p.categoryId)).length }; });
   await cacheSet('api:categories', out, 60);
   res.json(out);
 });
@@ -72,7 +84,8 @@ r.get('/products', async (req, res) => {
   let list = col('products').filter((p) => p.active);
   if (category) {
     const cat = col('categories').find((c) => c.slug === category || c.id === category);
-    list = list.filter((p) => p.categoryId === cat?.id);
+    const ids = cat ? categoryTree(cat.id) : new Set();
+    list = list.filter((p) => ids.has(p.categoryId));
   }
   if (ids) {
     const set = new Set(String(ids).split(','));
@@ -103,11 +116,17 @@ r.get('/products', async (req, res) => {
 r.get('/products/:slug', (req, res) => {
   const p = col('products').find((x) => (x.slug === req.params.slug || x.id === req.params.slug) && x.active);
   if (!p) return res.status(404).json({ error: 'Product not found' });
-  const related = col('products').filter((x) => x.active && x.categoryId === p.categoryId && x.id !== p.id).slice(0, 4);
+  const pick = (ids) => (ids || []).map((id) => col('products').find((x) => x.id === id && x.active && x.id !== p.id)).filter(Boolean);
+  // Hand-picked related products first, then same category, then featured.
+  const related = pick(p.relatedIds).slice(0, 4);
+  for (const x of col('products')) if (related.length < 4 && x.active && x.categoryId === p.categoryId && x.id !== p.id && !related.includes(x)) related.push(x);
   const fill = related.length < 4 ? col('products').filter((x) => x.active && x.featured && x.id !== p.id && !related.includes(x)).slice(0, 4 - related.length) : [];
+  const fbt = pick(p.fbtIds).slice(0, 4);
+  const settings = getSettings();
+  const guide = p.sizeGuideId && settings.sizeGuidesEnabled !== false ? col('sizeGuides').find((g) => g.id === p.sizeGuideId) : null;
   const reviews = col('reviews').filter((x) => x.productId === p.id && x.status === 'approved').slice(0, 30)
     .map(({ id, name, rating, title, text, verified, createdAt }) => ({ id, name, rating, title, text, verified, createdAt }));
-  res.json({ product: withMeta(p, req.user), related: [...related, ...fill].map((x) => withMeta(x, req.user)), reviews });
+  res.json({ product: withMeta(p, req.user), related: [...related, ...fill].map((x) => withMeta(x, req.user)), fbt: fbt.map((x) => withMeta(x, req.user)), sizeGuide: guide || null, reviews });
 });
 
 r.post('/products/:id/reviews', requireUser, rateLimit({ windowMs: 60 * 60e3, max: 10 }), (req, res) => {
@@ -180,6 +199,7 @@ r.put('/carts/:id', rateLimit({ windowMs: 10 * 60e3, max: 120 }), (req, res) => 
   const items = (Array.isArray(req.body.items) ? req.body.items : []).slice(0, 50).map((i) => ({
     productId: String(i.productId || ''), qty: Math.max(1, Math.floor(Number(i.qty) || 1)), mode: i.mode === 'blank' ? 'blank' : 'print',
     selections: i.selections && typeof i.selections === 'object' ? i.selections : {}, sizes: i.sizes || null,
+    ...(i.custom && typeof i.custom === 'object' ? { custom: Object.fromEntries(Object.entries(i.custom).slice(0, 10).map(([k, v]) => [String(k).slice(0, 60), String(v ?? '').slice(0, 1000)])) } : {}),
   }));
   const s = (v, n = 120) => String(v || '').trim().slice(0, n);
   const priced = items.length ? priceLines(items, req.user) : { lines: [] };
@@ -232,6 +252,24 @@ r.post('/track', rateLimit({ windowMs: 60e3, max: 120 }), (req, res) => {
   if (type === 'checkout') d.checkouts++;
   update('traffic', day, {});
   res.json({ ok: true });
+});
+
+// ---------- Blog ----------
+const postCard = ({ id, slug, title, excerpt, cover, coverAlt, author, category, tags, featured, publishedAt, updatedAt }) => ({ id, slug, title, excerpt, cover, coverAlt, author, category, tags, featured, publishedAt, updatedAt });
+const livePosts = () => (getSettings().blogEnabled === false ? [] : col('posts').filter((p) => p.published && (!p.publishedAt || p.publishedAt <= new Date().toISOString())))
+  .sort((a, b) => (b.publishedAt || '').localeCompare(a.publishedAt || ''));
+r.get('/posts', (req, res) => {
+  let list = livePosts();
+  if (req.query.category) list = list.filter((p) => (p.category || '').toLowerCase() === String(req.query.category).toLowerCase());
+  if (req.query.tag) list = list.filter((p) => (p.tags || []).some((t) => t.toLowerCase() === String(req.query.tag).toLowerCase()));
+  res.json(list.slice(0, 100).map(postCard));
+});
+r.get('/posts/:slug', (req, res) => {
+  const all = livePosts();
+  const p = all.find((x) => x.slug === req.params.slug);
+  if (!p) return res.status(404).json({ error: 'Post not found' });
+  const more = all.filter((x) => x.id !== p.id && (x.category === p.category || (x.tags || []).some((t) => (p.tags || []).includes(t)))).slice(0, 3);
+  res.json({ post: p, more: more.map(postCard) });
 });
 
 // ---------- Content pages ----------

@@ -3,7 +3,9 @@ data/db.json*
 uploads/*
 !uploads/.gitkeep
 !uploads/stock
+!uploads/kk
 !uploads/stock/**
+!uploads/kk/**
 backups/
 .env
 .env*.local
