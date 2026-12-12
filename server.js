@@ -11,6 +11,7 @@ import {
   securityHeadersMiddleware,
 } from './lib/infra/security.js';
 import { closeRedis, createSmartRateLimiter, getQueueStats, isRedisReady } from './lib/infra/redisClient.js';
+import { crawlMonitorMiddleware } from './lib/infra/crawlLog.js';
 import { initRealtime } from './lib/infra/realtime.js';
 import { runJsonBackup } from './lib/infra/backup.js';
 import authRoutes from './routes/auth.js';
@@ -46,6 +47,7 @@ app.use(corsMiddleware());
 app.use(express.json({ limit: '1mb' }));
 app.use(express.urlencoded({ extended: false }));
 app.use(sanitizeRequestMiddleware);
+app.use(crawlMonitorMiddleware());
 
 app.use('/uploads', express.static(UPLOAD_DIR, {
   maxAge: '30d',

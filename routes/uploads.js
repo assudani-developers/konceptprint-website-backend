@@ -3,11 +3,12 @@ import fs from 'fs';
 import multer from 'multer';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { convertFileToWebp, isRasterImageExt } from '../lib/imageWebp.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const UPLOAD_DIR = path.join(__dirname, '..', 'uploads');
 
-const ALLOWED = ['.pdf', '.png', '.jpg', '.jpeg', '.webp', '.svg', '.ai', '.psd', '.cdr', '.eps', '.zip', '.xlsx', '.xls', '.csv', '.webm', '.m4a', '.mp3', '.ogg', '.wav'];
+const ALLOWED = ['.pdf', '.png', '.jpg', '.jpeg', '.webp', '.gif', '.avif', '.svg', '.ai', '.psd', '.cdr', '.eps', '.zip', '.xlsx', '.xls', '.csv', '.webm', '.m4a', '.mp3', '.ogg', '.wav'];
 
 function verifyAndSanitizeUpload(filePath, ext) {
   const buf = fs.readFileSync(filePath);
@@ -50,7 +51,7 @@ import { rateLimit } from '../lib/rateLimit.js';
 
 const r = Router();
 r.post('/', rateLimit({ windowMs: 10 * 60e3, max: 40 }), (req, res) => {
-  upload().single('file')(req, res, (err) => {
+  upload().single('file')(req, res, async (err) => {
     if (err) return res.status(400).json({ error: err.message });
     if (!req.file) return res.status(400).json({ error: 'No file received.' });
     const ext = path.extname(req.file.originalname).toLowerCase();
@@ -58,7 +59,16 @@ r.post('/', rateLimit({ windowMs: 10 * 60e3, max: 40 }), (req, res) => {
       fs.unlink(req.file.path, () => {});
       return res.status(400).json({ error: 'Uploaded file content does not match its extension.' });
     }
-    res.json({ url: `/uploads/${req.file.filename}`, name: req.file.originalname, size: req.file.size });
+    try {
+      if (isRasterImageExt(ext)) {
+        const out = await convertFileToWebp(req.file.path);
+        return res.json({ url: `/uploads/${out.filename}`, name: req.file.originalname, size: out.size, format: 'webp' });
+      }
+      res.json({ url: `/uploads/${req.file.filename}`, name: req.file.originalname, size: req.file.size });
+    } catch {
+      fs.unlink(req.file.path, () => {});
+      return res.status(400).json({ error: 'Invalid or corrupted image file.' });
+    }
   });
 });
 export default r;

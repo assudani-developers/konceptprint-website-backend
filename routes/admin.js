@@ -11,6 +11,7 @@ import { notifyCustomer } from '../lib/notify.js';
 import plus from './adminPlus.js';
 import content from './adminContent.js';
 import { upload, UPLOAD_DIR } from './uploads.js';
+import { convertFileToWebp, isRasterImageExt, saveBufferAsWebp } from '../lib/imageWebp.js';
 import { ORDER_STATUSES, restoreStock } from './orders.js';
 import { QUOTE_STATUSES } from './quotes.js';
 import { ratingFor } from './catalog.js';
@@ -606,12 +607,22 @@ r.put('/pages/:id', managerOnly, (req, res) => {
 r.delete('/pages/:id', managerOnly, (req, res) => res.json({ ok: remove('pages', req.params.id) }));
 
 // ---------- Image upload & media library (stored on this server in /uploads) ----------
-const IMG_EXT = new Set(['.png', '.jpg', '.jpeg', '.webp', '.svg', '.avif']);
+const IMG_EXT = new Set(['.png', '.jpg', '.jpeg', '.webp', '.svg', '.avif', '.gif']);
 r.post('/upload', (req, res) => {
-  upload(['.png', '.jpg', '.jpeg', '.webp', '.svg', '.avif'], 8).single('file')(req, res, (err) => {
+  upload(['.png', '.jpg', '.jpeg', '.webp', '.svg', '.avif', '.gif'], 8).single('file')(req, res, async (err) => {
     if (err) return res.status(400).json({ error: err.message });
     if (!req.file) return res.status(400).json({ error: 'No file received.' });
-    res.json({ url: `/uploads/${req.file.filename}` });
+    const ext = path.extname(req.file.originalname).toLowerCase();
+    try {
+      if (isRasterImageExt(ext)) {
+        const out = await convertFileToWebp(req.file.path);
+        return res.json({ url: `/uploads/${out.filename}`, format: 'webp', size: out.size });
+      }
+      res.json({ url: `/uploads/${req.file.filename}` });
+    } catch {
+      fs.unlink(req.file.path, () => {});
+      return res.status(400).json({ error: 'Invalid or corrupted image file.' });
+    }
   });
 });
 
@@ -640,8 +651,8 @@ r.get('/stock-search', async (req, res) => {
       .slice(0, 12)
       .map((x) => ({
         id: x.id,
-        url: `${x.urls.regular}&w=1600&q=85`,
-        thumb: x.urls.small || x.urls.thumb,
+        url: `${x.urls.regular}&w=1600&q=84&fm=webp`,
+        thumb: `${x.urls.small || x.urls.thumb}&fm=webp`,
         alt: x.alt_description || x.description || q,
         author: x.user?.name || 'Unsplash',
       }));
@@ -661,14 +672,23 @@ r.post('/import-image', async (req, res) => {
     if (!ct.startsWith('image/')) return res.status(400).json({ error: 'URL did not return an image.' });
     const buf = Buffer.from(await resp.arrayBuffer());
     if (buf.length > 8 * 1024 * 1024) return res.status(400).json({ error: 'Image is larger than 8 MB.' });
-    const ext = ct.includes('png') ? '.png' : ct.includes('webp') ? '.webp' : ct.includes('avif') ? '.avif' : '.jpg';
     const base = slugify(str(req.body.name, 40) || 'image') || 'image';
-    const filename = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}-${base}${ext}`;
-    fs.mkdirSync(UPLOAD_DIR, { recursive: true });
-    fs.writeFileSync(path.join(UPLOAD_DIR, filename), buf);
-    res.json({ url: `/uploads/${filename}` });
+    const randBase = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}-${base}`;
+    if (ct.includes('svg')) {
+      const cleaned = buf.toString('utf8')
+        .replace(/<script[\s\S]*?>[\s\S]*?<\/script>/gi, '')
+        .replace(/<foreignObject[\s\S]*?>[\s\S]*?<\/foreignObject>/gi, '')
+        .replace(/\son[a-z]+\s*=\s*(['"])[\s\S]*?\1/gi, '')
+        .replace(/javascript:/gi, '');
+      const filename = `${randBase}.svg`;
+      fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+      fs.writeFileSync(path.join(UPLOAD_DIR, filename), cleaned, 'utf8');
+      return res.json({ url: `/uploads/${filename}` });
+    }
+    const out = await saveBufferAsWebp(buf, UPLOAD_DIR, randBase);
+    res.json({ url: `/uploads/${out.filename}`, format: 'webp', size: out.size });
   } catch {
-    res.status(400).json({ error: 'Failed to download image from that URL.' });
+    res.status(400).json({ error: 'Failed to download or convert image from that URL.' });
   }
 });
 

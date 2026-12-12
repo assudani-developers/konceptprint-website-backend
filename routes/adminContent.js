@@ -5,6 +5,7 @@ import fs from 'fs';
 import path from 'path';
 import { col, findById, insert, update, remove, slugify, getSettings } from '../lib/db.js';
 import { UPLOAD_DIR } from './uploads.js';
+import { getCrawlStats } from '../lib/infra/crawlLog.js';
 
 const r = Router();
 const str = (v, n = 500) => String(v ?? '').trim().slice(0, n);
@@ -130,6 +131,11 @@ r.get('/brands', (_req, res) => {
   const map = {};
   for (const p of col('products')) if (p.brand) map[p.brand] = (map[p.brand] || 0) + 1;
   res.json(Object.entries(map).map(([name, count]) => ({ name, count })).sort((a, b) => a.name.localeCompare(b.name)));
+});
+
+// ---------- SEO bot crawl & 404/5xx analytics ----------
+r.get('/seo/crawl-stats', async (_req, res) => {
+  res.json(await getCrawlStats());
 });
 
 export default r;
