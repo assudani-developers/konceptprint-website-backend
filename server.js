@@ -22,12 +22,15 @@ import showcaseRoutes from './routes/showcases.js';
 import uploadRoutes, { UPLOAD_DIR } from './routes/uploads.js';
 import adminRoutes from './routes/admin.js';
 import paymentRoutes, { sweepUnpaid } from './routes/payments.js';
+import shippingRoutes from './routes/shipping.js';
 import { createWaRouter, createWaWebhookRouter } from './routes/wa.js';
+import { registerBackgroundWorkers } from './lib/workers.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BACKUP_DIR = process.env.BACKUP_DIR || path.join(__dirname, '..', 'backups');
 
 await loadDb();
+registerBackgroundWorkers();
 
 const app = express();
 const server = http.createServer(app);
@@ -44,7 +47,7 @@ app.disable('x-powered-by');
 app.set('trust proxy', 'loopback');
 app.use(securityHeadersMiddleware());
 app.use(corsMiddleware());
-app.use(express.json({ limit: '1mb' }));
+app.use(express.json({ limit: '1mb', verify: (req, _res, buf) => { req.rawBody = buf; } }));
 app.use(express.urlencoded({ extended: false }));
 app.use(sanitizeRequestMiddleware);
 app.use(crawlMonitorMiddleware());
@@ -84,6 +87,7 @@ app.use('/api/quotes', quoteRoutes);
 app.use('/api/showcases', showcaseRoutes);
 app.use('/api/uploads', uploadRoutes);
 app.use('/api/payments', paymentRoutes);
+app.use('/api/shipping', shippingRoutes);
 const requireWaAccess = (req, res, next) => (['owner', 'manager', 'sales'].includes(req.admin?.role || 'owner') ? next() : res.status(403).json({ error: 'WhatsApp CRM requires owner, manager, or sales permissions.' }));
 
 app.use('/api/admin', adminRoutes);

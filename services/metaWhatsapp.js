@@ -165,6 +165,40 @@ export async function sendTemplateMessage(waRoot, to, { templateName, languageCo
   return { success: true, simulated: false, messageId: r.data?.messages?.[0]?.id || null, data: r.data };
 }
 
+export async function sendInteractiveButtonsMessage(waRoot, to, { bodyText, footerText = '', buttons = [] }) {
+  const cfg = getMetaConfig(waRoot);
+  const phone = cleanPhone(to);
+  if (!phone || phone.length < 10) return { success: false, error: `Invalid recipient phone: ${to}` };
+  if (!cfg.configured) {
+    return {
+      success: true,
+      simulated: true,
+      messageId: `wamid.sandbox.int.${Date.now()}.${Math.random().toString(36).slice(2, 6)}`,
+    };
+  }
+  const r = await metaRequest(cfg, `${cfg.apiBase}/${cfg.phoneId}/messages`, {
+    method: 'POST',
+    body: JSON.stringify({
+      messaging_product: 'whatsapp',
+      to: phone,
+      type: 'interactive',
+      interactive: {
+        type: 'button',
+        body: { text: String(bodyText || '').slice(0, 1024) },
+        ...(footerText ? { footer: { text: String(footerText).slice(0, 60) } } : {}),
+        action: {
+          buttons: buttons.slice(0, 3).map((b) => ({
+            type: 'reply',
+            reply: { id: String(b.id).slice(0, 256), title: String(b.title).slice(0, 20) },
+          })),
+        },
+      },
+    }),
+  });
+  if (!r.ok) return { success: false, error: r.error };
+  return { success: true, simulated: false, messageId: r.data?.messages?.[0]?.id || null, data: r.data };
+}
+
 export async function fetchMetaTemplates(waRoot) {
   const cfg = getMetaConfig(waRoot);
   if (!cfg.configured || !cfg.wabaId) {

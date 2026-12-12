@@ -12,6 +12,9 @@ import { publicUser } from '../lib/auth.js';
 import { adjustStock } from '../lib/stock.js';
 import { recordPayment, syncOrderPayment } from '../lib/payments.js';
 import { phonepeConfigured, refund as phonepeRefund, newTxnId } from '../lib/phonepe.js';
+import { razorpayConfigured, refundRazorpayPayment } from '../lib/razorpay.js';
+import { calculatePartialRefund } from '../lib/orderStateMachine.js';
+import { enqueueJob, getQueueStats } from '../lib/infra/redisClient.js';
 import { buildQuote } from '../lib/commerce.js';
 import { round2 } from '../lib/pricing.js';
 import { notifyCustomer } from '../lib/notify.js';
@@ -268,6 +271,45 @@ r.post('/orders/:id/reconcile', async (req, res) => {
   const o = findById('orders', req.params.id);
   if (!o) return res.status(404).json({ error: 'Not found' });
   res.json(await reconcileOrder(o.id));
+});
+
+r.post('/orders/:id/partial-refund', managerOnly, async (req, res) => {
+  const o = findById('orders', req.params.id);
+  if (!o) return res.status(404).json({ error: 'Not found' });
+  const returnItems = Array.isArray(req.body.returnItems) ? req.body.returnItems : [];
+  if (!returnItems.length) return res.status(400).json({ error: 'Provide returnItems [{ productId, qty }].' });
+
+  const calc = calculatePartialRefund({ order: o, returnItems });
+  if (req.body.dryRun) return res.json(calc);
+  if (calc.refundableAmount <= 0) {
+    return res.status(400).json({ error: 'Refundable amount after coupon adjustment is ₹0.', ...calc });
+  }
+
+  const reason = str(req.body.reason, 200) || (calc.couponClawback > 0 ? `Partial return (₹${calc.couponClawback} coupon adjusted)` : 'Partial return');
+  const rzpOrig = col('payments').find((p) => p.orderId === o.id && p.provider === 'razorpay' && p.kind === 'payment' && p.status === 'success' && p.amount >= calc.refundableAmount);
+  if (req.body.via === 'razorpay' || (!req.body.via && razorpayConfigured() && rzpOrig)) {
+    if (!rzpOrig) return res.status(400).json({ error: 'No Razorpay capture large enough for partial refund.' });
+    try {
+      const ref = await refundRazorpayPayment({ paymentId: rzpOrig.txnId, amountRs: calc.refundableAmount, notes: { reason } });
+      recordPayment(o, { kind: 'refund', provider: 'razorpay', method: 'online', amount: calc.refundableAmount, status: 'success', txnId: ref.id, ref: rzpOrig.txnId, note: reason, by: req.admin.name, raw: ref });
+    } catch (e) {
+      return res.status(e.status || 502).json({ error: e.message });
+    }
+  } else {
+    recordPayment(o, { kind: 'refund', provider: 'manual', method: str(req.body.method, 20) || 'upi', amount: calc.refundableAmount, note: reason, by: req.admin.name });
+  }
+  res.json({ order: findById('orders', o.id), ...calc });
+});
+
+r.post('/orders/:id/shiprocket', async (req, res) => {
+  const o = findById('orders', req.params.id);
+  if (!o) return res.status(404).json({ error: 'Not found' });
+  const jobId = await enqueueJob('shiprocket_create', { orderId: o.id });
+  res.json({ ok: true, jobId });
+});
+
+r.get('/queue/status', async (_req, res) => {
+  res.json(await getQueueStats());
 });
 
 // ---------- Orders: manual (draft) orders & bulk actions ----------

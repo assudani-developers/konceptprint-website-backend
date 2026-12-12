@@ -1,6 +1,8 @@
 import { Router } from 'express';
 import crypto from 'crypto';
-import { col, findById, insert, update, remove, getRoot, patchRoot, getSettings } from '../lib/db.js';
+import { col, findById, insert, update, remove, getRoot, patchRoot, getSettings, upsertRowDirect } from '../lib/db.js';
+import { canTransitionOrderStatus } from '../lib/orderStateMachine.js';
+import { enqueueJob } from '../lib/infra/redisClient.js';
 import {
   cleanPhone,
   getMetaConfig,
@@ -176,9 +178,12 @@ export function createWaWebhookRouter() {
             const profileName = value.contacts?.[0]?.profile?.name || '';
             const contact = findOrCreateContact(m.from, profileName);
             let msgText = '';
+            let interactiveId = '';
             if (m.type === 'text') msgText = m.text?.body || '';
-            else if (m.type === 'interactive') msgText = m.interactive?.button_reply?.title || m.interactive?.list_reply?.title || '[Interactive reply]';
-            else msgText = `[${m.type || 'message'}]`;
+            else if (m.type === 'interactive') {
+              interactiveId = m.interactive?.button_reply?.id || m.interactive?.list_reply?.id || '';
+              msgText = m.interactive?.button_reply?.title || m.interactive?.list_reply?.title || '[Interactive reply]';
+            } else msgText = `[${m.type || 'message'}]`;
 
             const ts = Number(m.timestamp) > 0
               ? new Date(Number(m.timestamp) >= 1e12 ? Number(m.timestamp) : Number(m.timestamp) * 1000).toISOString()
@@ -193,13 +198,50 @@ export function createWaWebhookRouter() {
               status: 'delivered',
               timestamp: ts,
             });
+            const isOptOut = /^\s*(stop|unsubscribe|opt\s*out|cancel\s*promo)\s*$/i.test(msgText);
             update('waContacts', contact.id, {
               lastInboundAt: ts,
               lastMessageText: msgText,
               lastMessageAt: ts,
               unreadCount: (contact.unreadCount || 0) + 1,
+              ...(isOptOut ? { optedIn: false, optedOutAt: ts } : {}),
             });
             broadcast('message', { contactId: contact.id, message: saved });
+
+            if (isOptOut) {
+              await sendTextMessage(waConfig(), contact.phone, 'You have been opted out from promotional WhatsApp messages. Reply START anytime to re-subscribe.');
+              continue;
+            }
+
+            if (interactiveId.startsWith('COD_CONFIRM:') || interactiveId.startsWith('COD_CANCEL:')) {
+              const orderNo = interactiveId.split(':')[1];
+              const order = col('orders').find((o) => o.number === orderNo);
+              if (order) {
+                if (interactiveId.startsWith('COD_CONFIRM:') && canTransitionOrderStatus(order.status, 'confirmed')) {
+                  const upd = update('orders', order.id, {
+                    status: 'confirmed',
+                    timeline: [...(order.timeline || []), { status: 'confirmed', at: ts, note: 'COD confirmed by customer on WhatsApp' }],
+                  });
+                  await upsertRowDirect('orders', upd).catch(() => {});
+                  enqueueJob('shiprocket_create', { orderId: order.id });
+                  await sendTextMessage(waConfig(), contact.phone, `Confirmed! Your COD order ${order.number} is now queued for production & dispatch.`);
+                } else if (interactiveId.startsWith('COD_CANCEL:') && canTransitionOrderStatus(order.status, 'cancelled')) {
+                  for (const l of order.items || []) {
+                    const p = findById('products', l.productId);
+                    if (p?.trackStock && !order.stockRestored) update('products', p.id, { stock: (Number(p.stock) || 0) + (Number(l.qty) || 0) });
+                  }
+                  const upd = update('orders', order.id, {
+                    status: 'cancelled',
+                    stockRestored: true,
+                    timeline: [...(order.timeline || []), { status: 'cancelled', at: ts, note: 'COD cancelled by customer on WhatsApp' }],
+                  });
+                  await upsertRowDirect('orders', upd).catch(() => {});
+                  await sendTextMessage(waConfig(), contact.phone, `Your COD order ${order.number} has been cancelled as requested.`);
+                }
+              }
+              continue;
+            }
+
             await runAutoReply(contact, msgText);
           }
         }

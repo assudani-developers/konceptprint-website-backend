@@ -16,8 +16,9 @@ import { ORDER_STATUSES, restoreStock } from './orders.js';
 import { QUOTE_STATUSES } from './quotes.js';
 import { ratingFor } from './catalog.js';
 import { createWaRouter } from './wa.js';
-import { cacheDelPrefix } from '../lib/infra/redisClient.js';
+import { cacheDelPrefix, enqueueJob } from '../lib/infra/redisClient.js';
 import { getSeoContent } from '../lib/seoContentSeed.js';
+import { assertOrderTransition } from '../lib/orderStateMachine.js';
 
 const r = Router();
 const str = (v, n = 500) => String(v ?? '').trim().slice(0, n);
@@ -289,7 +290,11 @@ r.patch('/orders/:id', (req, res) => {
   if (!o) return res.status(404).json({ error: 'Not found' });
   const patch = {};
   if (req.body.status && req.body.status !== o.status) {
-    if (!ORDER_STATUSES.includes(req.body.status)) return res.status(400).json({ error: 'Invalid status' });
+    try {
+      assertOrderTransition(o.status, req.body.status);
+    } catch (err) {
+      return res.status(err.status || 409).json({ error: err.message });
+    }
     patch.status = req.body.status;
     patch.timeline = [...(o.timeline || []), { status: req.body.status, at: new Date().toISOString(), note: str(req.body.note) }];
     if (req.body.status === 'cancelled') restoreStock(o);
@@ -297,6 +302,7 @@ r.patch('/orders/:id', (req, res) => {
   for (const k of ['trackingId', 'courier', 'internalNote', 'proofUrl', 'trackingUrl']) if (k in req.body) patch[k] = str(req.body[k], 2000);
   if (Array.isArray(req.body.tags)) patch.tags = req.body.tags.map((t) => str(t, 30)).filter(Boolean);
   const out = update('orders', o.id, patch);
+  if (patch.status === 'confirmed' && !out.shiprocketOrderId) enqueueJob('shiprocket_create', { orderId: out.id });
   if (patch.status || (patch.proofUrl && patch.proofUrl !== o.proofUrl)) notifyCustomer(out, patch.proofUrl && !patch.status ? 'proof' : patch.status);
   res.json(out);
 });
@@ -504,7 +510,7 @@ r.get('/settings', (_req, res) => {
   res.json({ ...s, seoGuides: seoContent.guides, seoSolutions: seoContent.solutions });
 });
 r.put('/settings', managerOnly, async (req, res) => {
-  const text = ['logo', 'logoAlt', 'favicon', 'storeName', 'tagline', 'phone', 'whatsapp', 'email', 'address', 'announcement', 'announcementCode', 'offerPopupBadge', 'offerPopupTitle', 'offerPopupSubtitle', 'offerPopupCode', 'offerPopupCtaLabel', 'offerPopupCtaHref', 'offerPopupImage', 'offerPopupImageAlt', 'offerPopupExpiresAt', 'instagram', 'facebook', 'linkedin', 'gstin', 'invoicePrefix', 'defaultHsn', 'bankDetails', 'upiId', 'returnPolicy', 'storeState', 'legalName', 'grievanceName', 'grievanceEmail', 'grievancePhone', 'policyUpdated', 'maintenanceMessage', 'youtube', 'twitter', 'pinterest', 'gaId', 'gtmId', 'metaPixelId', 'googleVerification', 'bingVerification', 'brandColor', 'accentColor', 'headerCtaLabel', 'headerCtaHref', 'footerAbout', 'copyrightText', 'whatsappButtonText'];
+  const text = ['logo', 'logoAlt', 'favicon', 'storeName', 'tagline', 'phone', 'whatsapp', 'email', 'address', 'announcement', 'announcementCode', 'offerPopupBadge', 'offerPopupTitle', 'offerPopupSubtitle', 'offerPopupCode', 'offerPopupCtaLabel', 'offerPopupCtaHref', 'offerPopupImage', 'offerPopupImageAlt', 'offerPopupExpiresAt', 'instagram', 'facebook', 'linkedin', 'gstin', 'invoicePrefix', 'defaultHsn', 'bankDetails', 'upiId', 'returnPolicy', 'storeState', 'legalName', 'grievanceName', 'grievanceEmail', 'grievancePhone', 'policyUpdated', 'maintenanceMessage', 'youtube', 'twitter', 'pinterest', 'gaId', 'gtmId', 'metaPixelId', 'metaCapiToken', 'razorpayKeyId', 'razorpayKeySecret', 'razorpayWebhookSecret', 'shiprocketEmail', 'shiprocketPassword', 'shiprocketPickup', 'shiprocketPickupPincode', 'shiprocketWebhookSecret', 'googleVerification', 'bingVerification', 'brandColor', 'accentColor', 'headerCtaLabel', 'headerCtaHref', 'footerAbout', 'copyrightText', 'whatsappButtonText'];
   const numeric = ['gstRate', 'freeShippingAbove', 'shippingFee', 'businessDiscount', 'resellerDiscount', 'bulkQuoteMin', 'codFee', 'codMaxOrder', 'codAdvancePct', 'prepaidDiscountPct', 'unpaidCancelMinutes', 'abandonedAfterMinutes'];
   const patch = {};
   for (const k of text) if (k in req.body) patch[k] = str(req.body[k], 500);
