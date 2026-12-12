@@ -527,7 +527,7 @@ r.put('/settings', managerOnly, (req, res) => {
     const h = req.body.home;
     const home = { ...(getSettings().home || {}) };
     for (const [k, v] of Object.entries(h)) {
-      if (typeof v === 'string') home[k] = str(v, k.endsWith('Text') ? 1200 : 500);
+      if (typeof v === 'string') home[k] = str(v, k.endsWith('Text') ? 2400 : 500);
     }
     if (Array.isArray(h.steps)) home.steps = h.steps.filter((x) => x.title).slice(0, 6).map((x) => ({ title: str(x.title, 80), text: str(x.text, 300) }));
     if (Array.isArray(h.studioPoints)) home.studioPoints = h.studioPoints.map((x) => str(x, 120)).filter(Boolean).slice(0, 6);
@@ -540,8 +540,9 @@ r.put('/settings', managerOnly, (req, res) => {
       trustItems: [6, { icon: 30, text: 80 }, 'text'],
       capabilities: [8, { icon: 30, title: 80, text: 300 }, 'title'],
       showkaseStats: [6, { title: 40, text: 80 }, 'title'],
-      heroSlides: [8, { eyebrow: 60, title: 120, text: 300, image: 500, imageAlt: 200, ctaLabel: 40, ctaHref: 240, code: 30, bg: 20 }, 'title'],
+      heroSlides: [8, { eyebrow: 60, title: 120, text: 300, image: 500, imageAlt: 200, ctaLabel: 40, ctaHref: 240, code: 30, bg: 20, theme: 20 }, 'title'],
       heroSideBanners: [2, { eyebrow: 60, title: 80, image: 500, imageAlt: 200, href: 240, bg: 20 }, 'title'],
+      varietyCards: [10, { title: 60, sub: 120, href: 240, image: 500, tint: 40, badge: 30 }, 'title'],
       budgets: [6, { label: 40, max: 10 }, 'label'],
     };
     for (const [key, [max, fields, required]] of Object.entries(LISTS)) {
