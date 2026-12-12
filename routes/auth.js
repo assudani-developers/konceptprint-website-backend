@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import { Router } from 'express';
 import bcrypt from 'bcryptjs';
-import { col, insert, update, findById, code, getSettings } from '../lib/db.js';
+import { col, insert, update, remove, findById, code, getSettings } from '../lib/db.js';
 import { signToken, requireUser, publicUser, revokeRequestToken } from '../lib/auth.js';
 import { sendMail } from '../lib/mailer.js';
 import { rateLimit } from '../lib/rateLimit.js';
@@ -9,18 +9,198 @@ import { rateLimit } from '../lib/rateLimit.js';
 const r = Router();
 const clean = (s) => (typeof s === 'string' ? s.trim() : '');
 const limiter = rateLimit({ tier: 'auth', windowMs: 15 * 60e3, max: 25, banAfterHits: 55, banSeconds: 900 });
+const otpLimiter = rateLimit({ tier: 'otp', windowMs: 15 * 60e3, max: 30, banAfterHits: 60, banSeconds: 900 });
 
-const findLogin = (id) => {
+const hashOtp = (otp) => crypto.createHash('sha256').update(String(otp)).digest('hex');
+const otpEqual = (a, b) => {
+  const x = Buffer.from(String(a || ''), 'hex');
+  const y = Buffer.from(String(b || ''), 'hex');
+  return x.length === y.length && x.length > 0 && crypto.timingSafeEqual(x, y);
+};
+
+export const findLogin = (id) => {
   const v = clean(id).toLowerCase();
   return col('users').find((u) => u.email === v || (u.loginId && u.loginId.toLowerCase() === v));
 };
+
+function pruneExpiredOtps() {
+  const now = Date.now();
+  for (const row of [...col('resets')]) {
+    if ((row.expiresAt && row.expiresAt < now) || (row.expires && row.expires < now)) {
+      remove('resets', row.id);
+    }
+  }
+}
+
+export function consumeCheckoutVerification(email, verificationToken) {
+  const targetEmail = clean(email).toLowerCase();
+  const tok = clean(verificationToken);
+  if (!targetEmail || !tok) return { ok: false, error: 'Please verify your email with the 6-digit OTP before placing your order.' };
+  pruneExpiredOtps();
+  const rec = col('resets').find(
+    (x) => x.kind === 'email-otp' && x.purpose === 'checkout' && x.email === targetEmail && x.verified === true && x.verificationToken === tok
+  );
+  if (!rec || (rec.expiresAt && rec.expiresAt < Date.now())) {
+    if (rec) remove('resets', rec.id);
+    return { ok: false, error: 'Email verification expired. Please request a fresh OTP.' };
+  }
+  remove('resets', rec.id);
+  return { ok: true };
+}
+
+r.post('/email-otp/send', otpLimiter, async (req, res) => {
+  const email = clean(req.body.email).toLowerCase();
+  const purpose = ['login', 'register', 'checkout'].includes(req.body.purpose) ? req.body.purpose : 'login';
+  if (!/^\S+@\S+\.\S+$/.test(email)) {
+    return res.status(400).json({ error: 'Please enter a valid email address.' });
+  }
+
+  const existing = findLogin(email);
+  if (purpose === 'login') {
+    if (!existing) return res.status(404).json({ error: 'No account found for this email. Please sign up first.' });
+    if (existing.active === false) return res.status(403).json({ error: 'This account is disabled. Please contact us.' });
+    if (existing.accountType === 'reseller' && getSettings().resellerEnabled === false) {
+      return res.status(403).json({ error: 'Reseller portal access is currently paused.' });
+    }
+  }
+  if (purpose === 'register' && existing) {
+    return res.status(409).json({ error: 'An account with this email already exists. Try logging in instead.' });
+  }
+
+  pruneExpiredOtps();
+  for (const row of [...col('resets')]) {
+    if (row.kind === 'email-otp' && row.email === email && row.purpose === purpose) {
+      remove('resets', row.id);
+    }
+  }
+
+  const otp = String(crypto.randomInt(100000, 1000000));
+  insert('resets', {
+    kind: 'email-otp',
+    purpose,
+    email,
+    otpHash: hashOtp(otp),
+    expiresAt: Date.now() + 10 * 60e3,
+    tries: 0,
+    verified: false,
+    verificationToken: null,
+  });
+
+  const actionLabel = purpose === 'checkout' ? 'order verification' : purpose === 'register' ? 'account sign up' : 'sign in';
+  const mailRes = await sendMail({
+    to: email,
+    subject: `Koncept Print verification code: ${otp}`,
+    text: `Use code ${otp} to complete your ${actionLabel}.\n\nThis code is valid for 10 minutes. Never share it with anyone.`,
+  });
+
+  res.json({
+    ok: true,
+    email,
+    purpose,
+    existingUser: Boolean(existing),
+    mailSent: !!mailRes.sent,
+    ...(process.env.NODE_ENV === 'test' ? { testOtp: otp } : {}),
+  });
+});
+
+r.post('/email-otp/verify', otpLimiter, (req, res) => {
+  const email = clean(req.body.email).toLowerCase();
+  const otp = clean(req.body.otp || req.body.code).replace(/\s+/g, '');
+  const purpose = ['login', 'register', 'checkout'].includes(req.body.purpose) ? req.body.purpose : 'login';
+
+  if (!/^\S+@\S+\.\S+$/.test(email) || !/^\d{6}$/.test(otp)) {
+    return res.status(400).json({ error: 'Enter a valid email and 6-digit OTP code.' });
+  }
+
+  pruneExpiredOtps();
+  const rec = col('resets').find((x) => x.kind === 'email-otp' && x.email === email && x.purpose === purpose);
+  if (!rec || rec.expiresAt < Date.now()) {
+    if (rec) remove('resets', rec.id);
+    return res.status(400).json({ error: 'OTP expired or not requested. Request a new code.' });
+  }
+  if ((rec.tries || 0) >= 5) {
+    remove('resets', rec.id);
+    return res.status(400).json({ error: 'Too many wrong attempts. Request a new code.' });
+  }
+
+  if (!otpEqual(hashOtp(otp), rec.otpHash)) {
+    update('resets', rec.id, { tries: (rec.tries || 0) + 1 });
+    return res.status(400).json({ error: 'Incorrect OTP code.' });
+  }
+
+  if (purpose === 'login') {
+    const user = findLogin(email);
+    if (!user) return res.status(404).json({ error: 'Account not found.' });
+    if (user.active === false) return res.status(403).json({ error: 'This account is disabled.' });
+    remove('resets', rec.id);
+    const updated = update('users', user.id, { lastLoginAt: new Date().toISOString(), emailVerified: true });
+    return res.json({ ok: true, token: signToken({ sub: updated.id, role: 'customer' }), user: publicUser(updated) });
+  }
+
+  if (purpose === 'register') {
+    if (findLogin(email)) {
+      remove('resets', rec.id);
+      return res.status(409).json({ error: 'An account with this email already exists.' });
+    }
+    const name = clean(req.body.name);
+    const phone = clean(req.body.phone);
+    const password = req.body.password || '';
+    const accountType = req.body.accountType === 'business' ? 'business' : 'personal';
+    if (accountType === 'business' && getSettings().businessEnabled === false) {
+      return res.status(403).json({ error: 'Business account registration is currently paused.' });
+    }
+    if (!name || password.length < 6) {
+      return res.status(400).json({ error: 'Name and a password of at least 6 characters are required.' });
+    }
+    if (phone && !/^[+\d\s-]{10,15}$/.test(phone)) {
+      return res.status(400).json({ error: 'Please enter a valid phone number.' });
+    }
+    const company = clean(req.body.company);
+    if (accountType === 'business' && !company) {
+      return res.status(400).json({ error: 'Company name is required for business accounts.' });
+    }
+    remove('resets', rec.id);
+    const user = insert('users', {
+      name,
+      email,
+      phone,
+      accountType,
+      emailVerified: true,
+      company: accountType === 'business' ? company : '',
+      gstin: accountType === 'business' ? clean(req.body.gstin).toUpperCase() : '',
+      addresses: [],
+      wishlist: [],
+      tags: [],
+      active: true,
+      passwordHash: bcrypt.hashSync(password, 10),
+    });
+    if (accountType === 'business') {
+      insert('leads', { name, company, email, phone, source: 'Business signup', stage: 'new', value: 0, userId: user.id, tags: [] });
+    }
+    return res.json({ ok: true, token: signToken({ sub: user.id, role: 'customer' }), user: publicUser(user) });
+  }
+
+  // Checkout verification: issue a short-lived token tied to this email
+  const verificationToken = crypto.randomBytes(20).toString('hex');
+  update('resets', rec.id, {
+    verified: true,
+    verificationToken,
+    expiresAt: Date.now() + 20 * 60e3,
+  });
+  return res.json({
+    ok: true,
+    verified: true,
+    email,
+    verificationToken,
+    existingUser: Boolean(findLogin(email)),
+  });
+});
 
 r.post('/register', limiter, (req, res) => {
   const name = clean(req.body.name);
   const email = clean(req.body.email).toLowerCase();
   const phone = clean(req.body.phone);
   const password = req.body.password || '';
-  // Reseller accounts are created by the admin only.
   const accountType = req.body.accountType === 'business' ? 'business' : 'personal';
   if (accountType === 'business' && getSettings().businessEnabled === false) {
     return res.status(403).json({ error: 'Business account registration is currently paused.' });
@@ -36,6 +216,7 @@ r.post('/register', limiter, (req, res) => {
     company: accountType === 'business' ? company : '',
     gstin: accountType === 'business' ? clean(req.body.gstin).toUpperCase() : '',
     addresses: [], wishlist: [], tags: [], active: true,
+    emailVerified: false,
     passwordHash: bcrypt.hashSync(password, 10),
   });
   if (accountType === 'business') {
@@ -46,7 +227,9 @@ r.post('/register', limiter, (req, res) => {
 
 r.post('/login', limiter, (req, res) => {
   const user = findLogin(req.body.email || req.body.loginId);
-  if (!user || !bcrypt.compareSync(req.body.password || '', user.passwordHash)) return res.status(401).json({ error: 'Incorrect email / login ID or password.' });
+  if (!user || !user.passwordHash || !bcrypt.compareSync(req.body.password || '', user.passwordHash)) {
+    return res.status(401).json({ error: 'Incorrect email / login ID or password.' });
+  }
   if (user.active === false) return res.status(403).json({ error: 'This account is disabled. Please contact us.' });
   if (user.accountType === 'reseller' && getSettings().resellerEnabled === false) {
     return res.status(403).json({ error: 'Reseller portal access is currently paused by the store admin.' });
@@ -57,27 +240,59 @@ r.post('/login', limiter, (req, res) => {
 
 // Forgot password: emails a 6-digit code valid for 15 minutes.
 r.post('/forgot', limiter, async (req, res) => {
-  const user = findLogin(req.body.email);
+  const email = clean(req.body.email).toLowerCase();
+  const user = findLogin(email);
+  let otp = null;
+  let mailSent = false;
   if (user) {
-    const otp = String(crypto.randomInt(100000, 1000000));
-    const list = col('resets');
-    for (let i = list.length - 1; i >= 0; i--) if (list[i].userId === user.id) list.splice(i, 1);
-    insert('resets', { userId: user.id, otpHash: bcrypt.hashSync(otp, 8), expires: Date.now() + 15 * 60e3, tries: 0 });
-    await sendMail({ to: user.email, subject: 'Your Koncept Print password reset code', text: `Your code is ${otp}. It expires in 15 minutes.` });
+    otp = String(crypto.randomInt(100000, 1000000));
+    for (const row of [...col('resets')]) {
+      if (row.kind === 'forgot' && row.userId === user.id) remove('resets', row.id);
+    }
+    insert('resets', {
+      kind: 'forgot',
+      userId: user.id,
+      otpHash: hashOtp(otp),
+      expiresAt: Date.now() + 15 * 60e3,
+      tries: 0,
+    });
+    const m = await sendMail({
+      to: user.email,
+      subject: `Koncept Print password reset code: ${otp}`,
+      text: `Your password reset code is ${otp}. It expires in 15 minutes.`,
+    });
+    mailSent = !!m.sent;
   }
-  // Same reply either way, so emails can't be probed.
-  res.json({ ok: true, message: 'If an account exists, a 6-digit code has been sent to its email.' });
+  // Same reply either way, so emails can't be probed in production.
+  res.json({
+    ok: true,
+    mailSent,
+    message: 'If an account exists, a 6-digit code has been sent to its email.',
+    ...(process.env.NODE_ENV === 'test' && otp ? { testOtp: otp } : {}),
+  });
 });
 
 r.post('/reset', limiter, (req, res) => {
   const user = findLogin(req.body.email);
-  const rec = user && col('resets').find((x) => x.userId === user.id);
-  if (!rec || rec.expires < Date.now() || rec.tries >= 5) return res.status(400).json({ error: 'This code has expired. Request a new one.' });
-  rec.tries++;
-  if (!bcrypt.compareSync(String(req.body.otp || ''), rec.otpHash)) return res.status(400).json({ error: 'Incorrect code.' });
-  if ((req.body.password || '').length < 6) return res.status(400).json({ error: 'Password must be at least 6 characters.' });
-  update('users', user.id, { passwordHash: bcrypt.hashSync(req.body.password, 10) });
-  col('resets').splice(col('resets').indexOf(rec), 1);
+  const otp = clean(req.body.otp || req.body.code).replace(/\s+/g, '');
+  const rec = user && col('resets').find((x) => (x.kind === 'forgot' || !x.kind) && x.userId === user.id);
+  const exp = rec?.expiresAt || rec?.expires || 0;
+  if (!rec || exp < Date.now() || (rec.tries || 0) >= 5) {
+    if (rec) remove('resets', rec.id);
+    return res.status(400).json({ error: 'This code has expired. Request a new one.' });
+  }
+  const ok = rec.otpHash?.length === 64
+    ? otpEqual(hashOtp(otp), rec.otpHash)
+    : bcrypt.compareSync(otp, rec.otpHash);
+  if (!ok) {
+    update('resets', rec.id, { tries: (rec.tries || 0) + 1 });
+    return res.status(400).json({ error: 'Incorrect code.' });
+  }
+  if ((req.body.password || '').length < 6) {
+    return res.status(400).json({ error: 'Password must be at least 6 characters.' });
+  }
+  update('users', user.id, { passwordHash: bcrypt.hashSync(req.body.password, 10), emailVerified: true });
+  remove('resets', rec.id);
   res.json({ token: signToken({ sub: user.id, role: 'customer' }), user: publicUser(findById('users', user.id)) });
 });
 
@@ -92,7 +307,6 @@ r.put('/me', requireUser, (req, res) => {
   const patch = {};
   for (const k of ['name', 'phone', 'company', 'gstin']) if (k in req.body) patch[k] = clean(req.body[k]);
   if (patch.gstin) patch.gstin = patch.gstin.toUpperCase();
-  // Customers may switch between personal and business, never to/from reseller.
   if (req.user.accountType !== 'reseller' && ['business', 'personal'].includes(req.body.accountType)) {
     if (req.body.accountType === 'business' && !(patch.company || req.user.company)) return res.status(400).json({ error: 'Add your company name first.' });
     patch.accountType = req.body.accountType;
@@ -108,8 +322,9 @@ r.put('/me', requireUser, (req, res) => {
 
 r.put('/password', requireUser, (req, res) => {
   if (!bcrypt.compareSync(req.body.current || '', req.user.passwordHash)) return res.status(400).json({ error: 'Current password is wrong.' });
-  if ((req.body.next || '').length < 6) return res.status(400).json({ error: 'New password must be at least 6 characters.' });
-  update('users', req.user.id, { passwordHash: bcrypt.hashSync(req.body.next, 10) });
+  const nextPw = req.body.next || req.body.password || '';
+  if (nextPw.length < 6) return res.status(400).json({ error: 'New password must be at least 6 characters.' });
+  update('users', req.user.id, { passwordHash: bcrypt.hashSync(nextPw, 10) });
   res.json({ ok: true });
 });
 

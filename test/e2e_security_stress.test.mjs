@@ -183,6 +183,124 @@ test('Koncept Website Backend E2E, RBAC, Concurrency, Security & Stress Suite', 
     assert.equal(raceStatuses.filter((s) => s === 400 || s === 409).length, 7);
   });
 
+  await t.test('4b. Pre-order Email OTP, password setup, direct login, Profile Order History & Forgot Password OTP', async () => {
+    const email = `buyer.otp.${testRunId}@example.com`;
+    const checkoutPassword = 'Kp!Strong987';
+
+    // 1. Pre-order OTP send + verify -> checkout creates account & directly signs user in
+    const sendCheckout = await (await fetch(`${WEB_BASE}/api/auth/email-otp/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email, purpose: 'checkout' }),
+    })).json();
+    assert.equal(sendCheckout.ok, true);
+    assert.match(String(sendCheckout.testOtp || ''), /^\d{6}$/);
+
+    const verifyCheckout = await (await fetch(`${WEB_BASE}/api/auth/email-otp/verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email, otp: sendCheckout.testOtp, purpose: 'checkout' }),
+    })).json();
+    assert.equal(verifyCheckout.verified, true);
+    assert.ok(verifyCheckout.verificationToken);
+
+    // Must fail if verificationToken is missing when requireEmailOtp=true
+    const unverifiedOrder = await fetch(`${WEB_BASE}/api/orders`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        address: { name: 'Kavita Sharma', phone: '9829011223', email, line1: 'MI Road 14', city: 'Jaipur', state: 'Rajasthan', pincode: '302001' },
+        paymentMethod: 'cod',
+        requireEmailOtp: true,
+        items: [{ productId: 'p-std-cards', qty: 100 }],
+      }),
+    });
+    assert.equal(unverifiedOrder.status, 400);
+
+    // Verified checkout with generated/entered password -> returns order + JWT token + user
+    const orderRes = await (await fetch(`${WEB_BASE}/api/orders`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Idempotency-Key': `otp-ord-${testRunId}` },
+      body: JSON.stringify({
+        address: { name: 'Kavita Sharma', phone: '9829011223', email, line1: 'MI Road 14', city: 'Jaipur', state: 'Rajasthan', pincode: '302001' },
+        paymentMethod: 'cod',
+        verificationToken: verifyCheckout.verificationToken,
+        checkoutPassword,
+        requireEmailOtp: true,
+        items: [{ productId: 'p-std-cards', qty: 100 }],
+      }),
+    })).json();
+    assert.ok(orderRes.order?.id);
+    assert.ok(orderRes.token, 'auto-logs in user after verified checkout');
+    assert.equal(orderRes.user.email, email);
+    assert.equal(orderRes.order.userId, orderRes.user.id);
+
+    // 2. Profile Order History returns the newly placed order immediately
+    const history = await (await fetch(`${WEB_BASE}/api/orders/mine`, {
+      headers: { Authorization: `Bearer ${orderRes.token}` },
+    })).json();
+    assert.ok(history.some((o) => o.id === orderRes.order.id));
+
+    // 3. User can sign in directly with Email OTP OR password
+    const pwLogin = await (await fetch(`${WEB_BASE}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email, password: checkoutPassword }),
+    })).json();
+    assert.ok(pwLogin.token);
+
+    const otpLoginSend = await (await fetch(`${WEB_BASE}/api/auth/email-otp/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email, purpose: 'login' }),
+    })).json();
+    assert.match(String(otpLoginSend.testOtp || ''), /^\d{6}$/);
+    const otpLoginVerify = await (await fetch(`${WEB_BASE}/api/auth/email-otp/verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email, otp: otpLoginSend.testOtp, purpose: 'login' }),
+    })).json();
+    assert.ok(otpLoginVerify.token);
+
+    // 4. Forgot password via Email OTP + Reset + New password sign-in
+    const forgotRes = await (await fetch(`${WEB_BASE}/api/auth/forgot`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email }),
+    })).json();
+    assert.match(String(forgotRes.testOtp || ''), /^\d{6}$/);
+
+    const resetRes = await (await fetch(`${WEB_BASE}/api/auth/reset`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email, otp: forgotRes.testOtp, password: 'NewPassword@99' }),
+    })).json();
+    assert.ok(resetRes.token);
+
+    const newPwLogin = await fetch(`${WEB_BASE}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email, password: 'NewPassword@99' }),
+    });
+    assert.equal(newPwLogin.status, 200);
+
+    // 5. Email OTP Sign-up creates verified user & logs directly in
+    const regEmail = `signup.otp.${testRunId}@example.com`;
+    const regSend = await (await fetch(`${WEB_BASE}/api/auth/email-otp/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: regEmail, purpose: 'register' }),
+    })).json();
+    assert.match(String(regSend.testOtp || ''), /^\d{6}$/);
+    const regVerify = await (await fetch(`${WEB_BASE}/api/auth/email-otp/verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: regEmail, otp: regSend.testOtp, purpose: 'register', name: 'Neha Jain', phone: '9829099887', password: 'Signup@123' }),
+    })).json();
+    assert.ok(regVerify.token);
+    assert.equal(regVerify.user.email, regEmail);
+  });
+
   await t.test('5. Balanced rate limiting & gzip backup verification', async () => {
     const adminChecks = await Promise.all(
       Array.from({ length: 45 }, () => fetch(`${WEB_BASE}/api/admin/stats`, { headers: adminHeader }).then((r) => r.status))

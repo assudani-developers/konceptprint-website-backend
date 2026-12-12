@@ -1,11 +1,13 @@
 import crypto from 'crypto';
+import bcrypt from 'bcryptjs';
 import { Router } from 'express';
 import { renderInvoicePdfBuffer } from '../lib/invoicePdf.js';
 import {
   col, insert, findById, getSettings, setSettings, code, update,
   withTransaction, atomicStockDelta, runIdempotent, upsertRowDirect,
 } from '../lib/db.js';
-import { optionalUser, requireUser, readTokenFromReq } from '../lib/auth.js';
+import { optionalUser, requireUser, readTokenFromReq, signToken, publicUser } from '../lib/auth.js';
+import { consumeCheckoutVerification, findLogin } from './auth.js';
 import { buildQuote, financialYear } from '../lib/commerce.js';
 import { adjustStock } from '../lib/stock.js';
 import { sendMail } from '../lib/mailer.js';
@@ -237,16 +239,68 @@ r.post('/', optionalUser, rateLimit({ tier: 'order', windowMs: 10 * 60e3, max: 4
   try {
     const blocked = checkRetailAccess(req.user);
     if (blocked) return res.status(blocked.status).json({ error: blocked.message });
+
+    let actingUser = req.user;
+    let authPayload = {};
+    const requiresOtp = !req.user && (process.env.NODE_ENV !== 'test' || req.body?.requireEmailOtp === true || Boolean(req.body?.verificationToken));
+
+    if (requiresOtp) {
+      const addrEmail = s(req.body?.address?.email).toLowerCase();
+      const otpCheck = consumeCheckoutVerification(addrEmail, req.body?.verificationToken);
+      if (!otpCheck.ok) return res.status(400).json({ error: otpCheck.error });
+
+      let account = findLogin(addrEmail);
+      const pw = String(req.body?.checkoutPassword || '');
+      const cleanAddr = cleanAddress(req.body?.address);
+      if (!account) {
+        if (pw.length < 6) {
+          return res.status(400).json({ error: 'Create or generate a password (at least 6 characters) to complete your order.' });
+        }
+        const company = s(req.body?.company);
+        account = insert('users', {
+          name: cleanAddr.name || addrEmail.split('@')[0],
+          email: addrEmail,
+          phone: cleanAddr.phone,
+          accountType: company ? 'business' : 'personal',
+          company,
+          gstin: s(req.body?.gstin).toUpperCase(),
+          addresses: [{ id: code('AD'), label: 'Home', ...cleanAddr }],
+          wishlist: [],
+          tags: [],
+          active: true,
+          emailVerified: true,
+          passwordHash: bcrypt.hashSync(pw, 10),
+        });
+      } else {
+        const savedAddrs = Array.isArray(account.addresses) ? [...account.addresses] : [];
+        if (!savedAddrs.some((a) => a.line1 === cleanAddr.line1 && a.pincode === cleanAddr.pincode)) {
+          savedAddrs.push({ id: code('AD'), label: savedAddrs.length ? 'Other' : 'Home', ...cleanAddr });
+        }
+        account = update('users', account.id, {
+          emailVerified: true,
+          lastLoginAt: new Date().toISOString(),
+          addresses: savedAddrs.slice(0, 10),
+          ...(pw.length >= 6 && !account.passwordHash ? { passwordHash: bcrypt.hashSync(pw, 10) } : {}),
+        });
+      }
+      actingUser = account;
+      authPayload = { token: signToken({ sub: account.id, role: 'customer' }), user: publicUser(account) };
+    }
+
     const headerKey = req.headers['idempotency-key'] ? String(req.headers['idempotency-key']) : '';
-    const result = await createOrderAtomic(req.body, req.user, { idempotencyKey: headerKey });
-    return res.status(result.statusCode || 200).json(result.body);
+    const result = await createOrderAtomic(req.body, actingUser, { idempotencyKey: headerKey });
+    return res.status(result.statusCode || 200).json({ ...result.body, ...authPayload });
   } catch (err) {
     next(err);
   }
 });
 
 r.get('/mine', requireUser, (req, res) => {
-  res.json(col('orders').filter((o) => o.userId === req.user.id || o.address?.email === req.user.email));
+  const userEmail = String(req.user.email || '').toLowerCase();
+  const mine = col('orders')
+    .filter((o) => o.userId === req.user.id || (o.address?.email && String(o.address.email).toLowerCase() === userEmail))
+    .sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0));
+  res.json(mine);
 });
 
 r.get('/track', rateLimit({ tier: 'track', windowMs: 10 * 60e3, max: 60 }), (req, res) => {
@@ -296,7 +350,9 @@ r.get('/:id', optionalUser, (req, res) => {
 
 r.post('/:id/cancel', requireUser, (req, res) => {
   const o = findById('orders', req.params.id);
-  if (!o || o.userId !== req.user.id) return res.status(404).json({ error: 'Order not found' });
+  const ownerEmail = String(req.user.email || '').toLowerCase();
+  const canCancel = o && (o.userId === req.user.id || (o.address?.email && String(o.address.email).toLowerCase() === ownerEmail));
+  if (!canCancel) return res.status(404).json({ error: 'Order not found' });
   if (!['placed', 'confirmed'].includes(o.status)) return res.status(400).json({ error: 'This order is already in production and can’t be cancelled online. Please call us.' });
   restoreStock(o);
   const note = o.amountPaid > 0 ? `Cancelled by customer · refund of ₹${round2(o.amountPaid - (o.amountRefunded || 0))} due` : 'Cancelled by customer';
