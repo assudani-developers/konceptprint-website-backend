@@ -16,6 +16,8 @@ import { ORDER_STATUSES, restoreStock } from './orders.js';
 import { QUOTE_STATUSES } from './quotes.js';
 import { ratingFor } from './catalog.js';
 import { createWaRouter } from './wa.js';
+import { cacheDelPrefix } from '../lib/infra/redisClient.js';
+import { getSeoContent } from '../lib/seoContentSeed.js';
 
 const r = Router();
 const str = (v, n = 500) => String(v ?? '').trim().slice(0, n);
@@ -496,8 +498,12 @@ r.put('/coupons/:id', (req, res) => {
 r.delete('/coupons/:id', managerOnly, (req, res) => res.json({ ok: remove('coupons', req.params.id) }));
 
 // ---------- Settings ----------
-r.get('/settings', (_req, res) => res.json(getSettings()));
-r.put('/settings', managerOnly, (req, res) => {
+r.get('/settings', (_req, res) => {
+  const s = getSettings();
+  const seoContent = getSeoContent(s);
+  res.json({ ...s, seoGuides: seoContent.guides, seoSolutions: seoContent.solutions });
+});
+r.put('/settings', managerOnly, async (req, res) => {
   const text = ['logo', 'logoAlt', 'favicon', 'storeName', 'tagline', 'phone', 'whatsapp', 'email', 'address', 'announcement', 'announcementCode', 'offerPopupBadge', 'offerPopupTitle', 'offerPopupSubtitle', 'offerPopupCode', 'offerPopupCtaLabel', 'offerPopupCtaHref', 'offerPopupImage', 'offerPopupImageAlt', 'instagram', 'facebook', 'linkedin', 'gstin', 'invoicePrefix', 'defaultHsn', 'bankDetails', 'upiId', 'returnPolicy', 'storeState', 'legalName', 'grievanceName', 'grievanceEmail', 'grievancePhone', 'policyUpdated', 'maintenanceMessage', 'youtube', 'twitter', 'pinterest', 'gaId', 'gtmId', 'metaPixelId', 'googleVerification', 'bingVerification', 'brandColor', 'accentColor', 'headerCtaLabel', 'headerCtaHref', 'footerAbout', 'copyrightText', 'whatsappButtonText'];
   const numeric = ['gstRate', 'freeShippingAbove', 'shippingFee', 'businessDiscount', 'resellerDiscount', 'bulkQuoteMin', 'codFee', 'codMaxOrder', 'codAdvancePct', 'prepaidDiscountPct', 'unpaidCancelMinutes', 'abandonedAfterMinutes'];
   const patch = {};
@@ -574,7 +580,38 @@ r.put('/settings', managerOnly, (req, res) => {
     }
     patch.seo = nextSeo;
   }
-  res.json(setSettings(patch));
+  if (Array.isArray(req.body.seoGuides)) {
+    patch.seoGuides = req.body.seoGuides.filter((g) => g && str(g.slug) && str(g.title)).slice(0, 30).map((g) => ({
+      slug: slugify(str(g.slug, 100)),
+      pillar: !!g.pillar,
+      category: str(g.category, 80),
+      title: str(g.title, 200),
+      description: str(g.description, 400),
+      readTime: str(g.readTime, 30) || '4 min read',
+      updatedAt: str(g.updatedAt, 30) || new Date().toISOString().slice(0, 10),
+      author: g.author && typeof g.author === 'object' ? { name: str(g.author.name, 80), role: str(g.author.role, 80) } : { name: 'Koncept Production & Pre-Press Team', role: 'Studio Editorial' },
+      highlights: Array.isArray(g.highlights) ? g.highlights.map((x) => str(x, 300)).filter(Boolean).slice(0, 8) : [],
+      sections: Array.isArray(g.sections) ? g.sections.slice(0, 10) : [],
+      relatedLinks: Array.isArray(g.relatedLinks) ? g.relatedLinks.slice(0, 10) : [],
+      faqs: Array.isArray(g.faqs) ? g.faqs.filter((f) => f && f.q && f.a).slice(0, 12).map((f) => ({ q: str(f.q, 200), a: str(f.a, 800) })) : [],
+    }));
+  }
+  if (Array.isArray(req.body.seoSolutions)) {
+    patch.seoSolutions = req.body.seoSolutions.filter((x) => x && str(x.slug) && str(x.city)).slice(0, 40).map((x) => ({
+      slug: slugify(str(x.slug, 100)),
+      city: str(x.city, 80),
+      region: str(x.region, 80),
+      transit: str(x.transit, 240),
+      headline: str(x.headline, 200),
+      subheadline: str(x.subheadline, 400),
+      useCases: Array.isArray(x.useCases) ? x.useCases.map((u) => str(u, 200)).filter(Boolean).slice(0, 8) : [],
+      keywords: str(x.keywords, 300),
+    }));
+  }
+  const saved = setSettings(patch);
+  await cacheDelPrefix('api:').catch(() => {});
+  const seoContent = getSeoContent(saved);
+  res.json({ ...saved, seoGuides: seoContent.guides, seoSolutions: seoContent.solutions });
 });
 
 // ---------- Content pages (policies, about) ----------

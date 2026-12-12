@@ -6,6 +6,7 @@ import { findCoupon, checkCoupon, priceLines } from '../lib/commerce.js';
 import { rateLimit } from '../lib/rateLimit.js';
 import { sendMail } from '../lib/mailer.js';
 import { cacheGet, cacheSet } from '../lib/infra/redisClient.js';
+import { getSeoContent } from '../lib/seoContentSeed.js';
 
 const r = Router();
 r.use(optionalUser);
@@ -61,6 +62,14 @@ r.get('/settings', async (_req, res) => {
   const keys = ['logo', 'logoAlt', 'favicon', 'storeName', 'tagline', 'phone', 'whatsapp', 'email', 'address', 'gstRate', 'freeShippingAbove', 'shippingFee', 'businessDiscount', 'resellerDiscount', 'bulkQuoteMin', 'retailEnabled', 'businessEnabled', 'resellerEnabled', 'wholesaleEnabled', 'bulkQuotesEnabled', 'reviewsEnabled', 'couponsEnabled', 'maintenanceMode', 'maintenanceMessage', 'announcement', 'announcementCode', 'offerPopupEnabled', 'offerPopupBadge', 'offerPopupTitle', 'offerPopupSubtitle', 'offerPopupCode', 'offerPopupCtaLabel', 'offerPopupCtaHref', 'offerPopupImage', 'offerPopupImageAlt', 'offers', 'seo', 'instagram', 'facebook', 'linkedin', 'gstin', 'heroWords', 'stats', 'testimonials', 'upiId', 'bankDetails', 'storeState', 'codEnabled', 'codFee', 'codMaxOrder', 'shippingZones', 'prepaidDiscountPct', 'home', 'legalName', 'grievanceName', 'grievanceEmail', 'grievancePhone', 'policyUpdated', 'youtube', 'twitter', 'pinterest', 'gaId', 'gtmId', 'metaPixelId', 'googleVerification', 'bingVerification', 'brandColor', 'accentColor', 'customCss', 'headerLinks', 'footerColumns', 'headerCtaLabel', 'headerCtaHref', 'footerAbout', 'copyrightText', 'whatsappButton', 'whatsappButtonText', 'blogEnabled', 'wishlistEnabled', 'sizeGuidesEnabled'];
   const out = Object.fromEntries(keys.map((k) => [k, s[k]]));
   await cacheSet('api:settings', out, 60);
+  res.json(out);
+});
+
+r.get('/seo-content', async (_req, res) => {
+  const cached = await cacheGet('api:seo-content');
+  if (cached) return res.json(cached);
+  const out = getSeoContent(getSettings());
+  await cacheSet('api:seo-content', out, 60);
   res.json(out);
 });
 
