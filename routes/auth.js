@@ -105,13 +105,13 @@ export function consumeCheckoutVerification(email, verificationToken) {
 
 r.post('/email-otp/send', otpLimiter, async (req, res) => {
   const email = clean(req.body.email).toLowerCase();
-  const purpose = ['login', 'register', 'checkout'].includes(req.body.purpose) ? req.body.purpose : 'login';
+  const purpose = ['login', 'register', 'checkout', 'verify_email'].includes(req.body.purpose) ? req.body.purpose : 'login';
   if (!/^\S+@\S+\.\S+$/.test(email)) {
     return res.status(400).json({ error: 'Please enter a valid email address.' });
   }
 
   const existing = findLogin(email);
-  if (purpose === 'login') {
+  if (purpose === 'login' || purpose === 'verify_email') {
     if (!existing) return res.status(404).json({ error: 'No account found for this email. Please sign up first.' });
     if (existing.active === false) return res.status(403).json({ error: 'This account is disabled. Please contact us.' });
     if (existing.accountType === 'reseller' && getSettings().resellerEnabled === false) {
@@ -141,7 +141,7 @@ r.post('/email-otp/send', otpLimiter, async (req, res) => {
     verificationToken: null,
   });
 
-  const actionLabel = purpose === 'checkout' ? 'order verification' : purpose === 'register' ? 'account sign up' : 'sign in';
+  const actionLabel = purpose === 'checkout' ? 'order verification' : purpose === 'register' ? 'account sign up' : purpose === 'verify_email' ? 'email verification' : 'sign in';
   const mailRes = await sendMail({
     to: email,
     subject: `Koncept Print verification code: ${otp}`,
@@ -155,6 +155,7 @@ r.post('/email-otp/send', otpLimiter, async (req, res) => {
     purpose,
     existingUser: Boolean(existing),
     mailSent: !!mailRes.sent,
+    mailError: mailRes.sent ? '' : (mailRes.error || 'Could not deliver email right now.'),
     ...(process.env.NODE_ENV === 'test' ? { testOtp: otp } : {}),
   });
 });
@@ -162,7 +163,7 @@ r.post('/email-otp/send', otpLimiter, async (req, res) => {
 r.post('/email-otp/verify', otpLimiter, (req, res) => {
   const email = clean(req.body.email).toLowerCase();
   const otp = clean(req.body.otp || req.body.code).replace(/\s+/g, '');
-  const purpose = ['login', 'register', 'checkout'].includes(req.body.purpose) ? req.body.purpose : 'login';
+  const purpose = ['login', 'register', 'checkout', 'verify_email'].includes(req.body.purpose) ? req.body.purpose : 'login';
 
   if (!/^\S+@\S+\.\S+$/.test(email) || !/^\d{6}$/.test(otp)) {
     return res.status(400).json({ error: 'Enter a valid email and 6-digit OTP code.' });
@@ -236,6 +237,14 @@ r.post('/email-otp/verify', otpLimiter, (req, res) => {
     }
     const mergedUser = mergeDeviceIntoUser(user.id, reqDeviceId(req), req.body?.deviceState) || user;
     return res.json({ ok: true, token: signToken({ sub: mergedUser.id, role: 'customer' }), user: publicUser(mergedUser) });
+  }
+
+  if (purpose === 'verify_email') {
+    const user = findLogin(email);
+    if (!user) return res.status(404).json({ error: 'Account not found.' });
+    remove('resets', rec.id);
+    const updated = update('users', user.id, { emailVerified: true, emailVerifiedAt: new Date().toISOString() });
+    return res.json({ ok: true, verified: true, user: publicUser(updated) });
   }
 
   // Checkout verification: issue a short-lived token tied to this email
@@ -382,11 +391,13 @@ r.put('/me', requireUser, (req, res) => {
 });
 
 r.put('/password', requireUser, (req, res) => {
-  if (!bcrypt.compareSync(req.body.current || '', req.user.passwordHash)) return res.status(400).json({ error: 'Current password is wrong.' });
+  if (req.user.passwordHash && !bcrypt.compareSync(req.body.current || '', req.user.passwordHash)) {
+    return res.status(400).json({ error: 'Current password is wrong.' });
+  }
   const nextPw = req.body.next || req.body.password || '';
   if (nextPw.length < 6) return res.status(400).json({ error: 'New password must be at least 6 characters.' });
-  update('users', req.user.id, { passwordHash: bcrypt.hashSync(nextPw, 10) });
-  res.json({ ok: true });
+  const updated = update('users', req.user.id, { passwordHash: bcrypt.hashSync(nextPw, 10) });
+  res.json({ ok: true, user: publicUser(updated) });
 });
 
 // Wishlist

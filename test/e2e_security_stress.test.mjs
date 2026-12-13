@@ -241,6 +241,52 @@ test('Koncept Website Backend E2E, RBAC, Concurrency, Security & Stress Suite', 
     })).json();
     assert.ok(history.some((o) => o.id === orderRes.order.id));
 
+    // 2b. Verify-later checkout flow: places order without OTP, prevents auto-login into existing account
+    const vlEmail = `later-${testRunId}@example.com`;
+    const vlNewRes = await (await fetch(`${WEB_BASE}/api/orders`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Idempotency-Key': `vl-new-${testRunId}` },
+      body: JSON.stringify({
+        address: { name: 'Rohan Mehta', phone: '9829099887', email: vlEmail, line1: 'Station Rd 9', city: 'Balotra', state: 'Rajasthan', pincode: '344022' },
+        paymentMethod: 'cod',
+        verifyLater: true,
+        items: [{ productId: 'p-std-cards', qty: 100 }],
+      }),
+    })).json();
+    assert.ok(vlNewRes.order?.id);
+    assert.equal(vlNewRes.order.emailVerificationPending, true);
+    assert.ok(vlNewRes.token, 'new verify-later user receives session token to track & verify later');
+    assert.equal(vlNewRes.user?.emailVerified, false);
+
+    // Existing email using verify-later MUST NOT receive an auth JWT (account takeover protection)
+    const vlExistingRes = await (await fetch(`${WEB_BASE}/api/orders`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Idempotency-Key': `vl-ext-${testRunId}` },
+      body: JSON.stringify({
+        address: { name: 'Kavita Sharma', phone: '9829011223', email, line1: 'MI Road 14', city: 'Jaipur', state: 'Rajasthan', pincode: '302001' },
+        paymentMethod: 'cod',
+        verifyLater: true,
+        items: [{ productId: 'p-std-cards', qty: 100 }],
+      }),
+    })).json();
+    assert.ok(vlExistingRes.order?.id);
+    assert.equal(vlExistingRes.token, undefined, 'existing account must not auto-login via verifyLater');
+
+    // User created with verifyLater can verify email later via verify_email OTP purpose
+    const vlOtpSend = await (await fetch(`${WEB_BASE}/api/auth/email-otp/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: vlEmail, purpose: 'verify_email' }),
+    })).json();
+    assert.match(String(vlOtpSend.testOtp || ''), /^\d{6}$/);
+    const vlOtpVerify = await (await fetch(`${WEB_BASE}/api/auth/email-otp/verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: vlEmail, otp: vlOtpSend.testOtp, purpose: 'verify_email' }),
+    })).json();
+    assert.equal(vlOtpVerify.verified, true);
+    assert.equal(vlOtpVerify.user?.emailVerified, true);
+
     // 3. User can sign in directly with Email OTP OR password
     const pwLogin = await (await fetch(`${WEB_BASE}/api/auth/login`, {
       method: 'POST',

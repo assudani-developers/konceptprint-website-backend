@@ -117,6 +117,7 @@ export async function createOrderAtomic(body, user, { by = 'customer', allowAnyM
         idempotencyKey: key || undefined,
         cartId: s(body.cartId).slice(0, 64) || undefined,
         userId: user?.id || null,
+        emailVerificationPending: body?.verifyLater === true ? true : undefined,
         customerType: user?.accountType || 'guest',
         company: isOrg ? user.company || s(body.company) : s(body.company),
         gstin: (isOrg && user.gstin ? user.gstin : s(body.gstin)).toUpperCase(),
@@ -303,9 +304,45 @@ r.post('/', optionalUser, rateLimit({ tier: 'order', windowMs: 10 * 60e3, max: 4
 
     let actingUser = req.user;
     let authPayload = {};
-    const requiresOtp = !req.user && (process.env.NODE_ENV !== 'test' || req.body?.requireEmailOtp === true || Boolean(req.body?.verificationToken));
+    const verifyLater = !req.user && req.body?.verifyLater === true && req.body?.requireEmailOtp !== true && !req.body?.verificationToken;
+    const requiresOtp = !req.user && !verifyLater && (process.env.NODE_ENV !== 'test' || req.body?.requireEmailOtp === true || Boolean(req.body?.verificationToken));
 
-    if (requiresOtp) {
+    if (verifyLater) {
+      const addrEmail = s(req.body?.address?.email).toLowerCase();
+      if (!/^\S+@\S+\.\S+$/.test(addrEmail)) {
+        return res.status(400).json({ error: 'Please enter a valid email address.' });
+      }
+      const pw = String(req.body?.checkoutPassword || '');
+      if (pw && pw.length < 6) {
+        return res.status(400).json({ error: 'Password must be at least 6 characters, or leave it blank to verify later.' });
+      }
+      const existingAccount = findLogin(addrEmail);
+      const cleanAddr = cleanAddress(req.body?.address);
+      if (!existingAccount) {
+        const company = s(req.body?.company);
+        const created = insert('users', {
+          name: cleanAddr.name || addrEmail.split('@')[0],
+          email: addrEmail,
+          phone: cleanAddr.phone,
+          accountType: company ? 'business' : 'personal',
+          company,
+          gstin: s(req.body?.gstin).toUpperCase(),
+          addresses: [{ id: code('AD'), label: 'Home', ...cleanAddr }],
+          wishlist: [],
+          tags: [],
+          active: true,
+          emailVerified: false,
+          passwordHash: pw.length >= 6 ? bcrypt.hashSync(pw, 10) : null,
+        });
+        const did = String(req.body?.deviceId || req.headers['x-device-id'] || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+        const syncedAccount = did.length >= 8 ? (mergeDeviceIntoUser(created.id, did) || created) : created;
+        actingUser = syncedAccount;
+        authPayload = { token: signToken({ sub: syncedAccount.id, role: 'customer' }), user: publicUser(syncedAccount) };
+      } else {
+        // Keep guest pricing/privileges until email ownership is verified via OTP/login.
+        actingUser = null;
+      }
+    } else if (requiresOtp) {
       const addrEmail = s(req.body?.address?.email).toLowerCase();
       const otpCheck = consumeCheckoutVerification(addrEmail, req.body?.verificationToken);
       if (!otpCheck.ok) return res.status(400).json({ error: otpCheck.error });
