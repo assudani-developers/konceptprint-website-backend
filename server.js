@@ -121,6 +121,10 @@ app.use((req, res) => res.status(404).json({ error: `No route ${req.method} ${re
 app.use(errorTracker.middleware);
 
 const PORT = Number(process.env.PORT) || 5050;
+// Prevent slowloris / idle keep-alive sockets from pinning server RAM under high traffic.
+server.keepAliveTimeout = 15000;
+server.headersTimeout = 20000;
+server.requestTimeout = 30000;
 server.listen(PORT, () => {
   console.log(`Koncept Print API (PG + Redis + Socket.io) -> http://localhost:${PORT}`);
   if (typeof process.send === 'function') process.send('ready');
