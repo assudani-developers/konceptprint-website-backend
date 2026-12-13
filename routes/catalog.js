@@ -52,6 +52,8 @@ export function ratingFor(productId, ratingsMap) {
   return { rating: rs.length ? Math.round((rs.reduce((a, x) => a + x.rating, 0) / rs.length) * 10) / 10 : 0, reviews: rs.length };
 }
 
+const isDummyLatin = (txt = '') => /\b(lorem ipsum|nulla sit amet|consectetur adipiscing|dolor sit amet|sed do eiusmod|quis nostrud)\b/i.test(String(txt || ''));
+
 // Product as the current visitor should see it (reseller prices, rating, stock state).
 export const withMeta = (p, user, ctx = {}) => {
   const settings = ctx.settings || getSettings();
@@ -60,11 +62,14 @@ export const withMeta = (p, user, ctx = {}) => {
   const sorted = [...view.tiers].sort((a, b) => a.min - b.min);
   // Purchase cost, stock thresholds and import bookkeeping stay private.
   const { resellerTiers, costPrice, lowStock, source, sourceId, imageAlts, ...pub } = priced;
-  const blankSorted = [...(view.blankTiers || [])].sort((a, b) => a.min - b.min);
-  const blank = blankSorted.length
-    ? { blankMinQty: blankSorted[0].min, blankFrom: unitPrice(priced, blankSorted.at(-1).min, {}, 'blank'), blankStartingAt: unitPrice(priced, blankSorted[0].min, {}, 'blank') }
-    : {};
+  const blankSorted = [...(view.blankTiers || [])].sort((a, b) => a.min - a.min);
   const cat = ctx.catById ? ctx.catById.get(p.categoryId) : col('categories').find((c) => c.id === p.categoryId);
+  if (isDummyLatin(pub.short)) pub.short = `Custom printed ${cat?.name ? cat.name.toLowerCase() : 'merchandise'} with pre-press proof & pan-India delivery.`;
+  if (isDummyLatin(pub.description)) pub.description = pub.short;
+  const sortedBlank = [...(view.blankTiers || [])].sort((a, b) => a.min - b.min);
+  const blank = sortedBlank.length
+    ? { blankMinQty: sortedBlank[0].min, blankFrom: unitPrice(priced, sortedBlank.at(-1).min, {}, 'blank'), blankStartingAt: unitPrice(priced, sortedBlank[0].min, {}, 'blank') }
+    : {};
   return {
     ...pub,
     ...ratingFor(p.id, ctx.ratingsMap),
@@ -75,14 +80,14 @@ export const withMeta = (p, user, ctx = {}) => {
     minQty: sorted[0]?.min || 1,
     inStock: !p.trackStock || p.stock >= (sorted[0]?.min || 1),
     stock: p.trackStock ? p.stock : null,
-    blankEnabled: settings.wholesaleEnabled !== false && !!blankSorted.length,
+    blankEnabled: settings.wholesaleEnabled !== false && !!sortedBlank.length,
     ...blank,
   };
 };
 
 export const toCardProduct = (p) => {
   const {
-    description, customFields, specs, highlights, relatedIds, fbtIds, blankTiers, retailTiers, tiers, quantities,
+    description, customFields, specs, highlights, relatedIds, fbtIds, retailTiers, quantities,
     metaTitle, metaDescription, videoUrl, personalisationNote, options, sizes, tags, hsn, vendor, barcode, weight,
     sizeGuideId, brand, ...rest
   } = p;
