@@ -165,7 +165,7 @@ export const LEGAL = {
   grievanceName: '',
   grievanceEmail: 'konceptprinters@gmail.com',
   grievancePhone: '',
-  policyUpdated: '2026-12-10',
+  policyUpdated: '2026-12-14',
 };
 
 // Page bodies use a small, safe text format:
@@ -200,8 +200,8 @@ This policy explains how {{legalName}} ("we", "us") collects, uses and protects 
 ## Data we collect
 - **Account and contact details:** name, email address, phone number, company name and GSTIN.
 - **Order details:** delivery and billing addresses, the products you order, and the artwork, logos, text and voice notes you send us for printing.
-- **Payment details:** payments are handled by our payment partner (PhonePe). We receive the transaction reference and status. We never see or store your full card, UPI PIN or bank login details.
-- **Usage data:** pages visited, device and browser type, and approximate location from your IP address, used to keep the site secure and improve it.
+- **Payment details:** payments are handled through verified payment gateways (Razorpay, PhonePe) or bank/UPI. We receive only the transaction reference and status—never your card number, UPI PIN or banking credentials.
+- **Device & guest sync data:** anonymous browser device identifier used strictly to retain your wishlist, cart and checkout drafts across visits until you sign in.
 - **Messages:** what you write to us through forms, email, phone or WhatsApp.
 
 ## Why we use it
@@ -230,7 +230,7 @@ We do not sell your personal data.
 Order and invoice records are kept for at least 8 years as required by Indian tax law. Account data is kept while your account is active. Other data is deleted when it is no longer needed.
 
 ## Your rights
-You may ask to access, correct or erase your personal data, withdraw consent, or nominate another person to exercise these rights. Write to {{grievanceEmail}}. We will reply within 30 days. If you are not satisfied, you may complain to the Data Protection Board of India.
+You may download your personal data or permanently delete your account directly from your [Account Profile](/account#profile) or visit our [account & data deletion page](/policies/account-deletion). You may also write to {{grievanceEmail}} to access, correct or erase your data, withdraw consent, or complain to the Data Protection Board of India. We reply within 30 days.
 
 ## Security
 We use encrypted connections (HTTPS), hashed passwords, access controls and regular backups. No system is completely secure, so please keep your password private and tell us at once if you suspect misuse.
@@ -405,5 +405,37 @@ Email the grievance officer with your name, phone number, order number (if any) 
 {{legalName}}, {{address}}. GSTIN: {{gstin}}.
 
 If you are not satisfied with our response, you may approach the National Consumer Helpline (1915 or consumerhelpline.gov.in) or the consumer commission with jurisdiction.
+`),
+
+  page('data-safety', 'Data safety & security', 'legal', 'How we encrypt, store and limit access to your personal and artwork data.', `
+This disclosure explains how {{legalName}} protects user data across our storefront and backend APIs in compliance with the Information Technology Act and India's Digital Personal Data Protection Act, 2023.
+
+## Encryption & security in transit
+- All storefront, checkout and account traffic is encrypted via HTTPS/TLS.
+- Account passwords are stored using salted bcrypt hashes and never transmitted back to browsers.
+- Webhook signatures (Razorpay, Shiprocket, Meta) are cryptographically verified before processing.
+
+## Permissions & uploads
+- Artwork, audio notes and custom logo files are uploaded only when explicitly chosen by you during customization or inquiry.
+- Files are transmitted cleanly over HTTPS and processed strictly for order proofing and production.
+
+## Data portability & erasure
+- You can export a copy of your profile & order records or delete your account anytime from [My Account](/account#profile).
+- For assistance, write to {{grievanceEmail}}.
+`),
+
+  page('account-deletion', 'Account & data deletion', 'legal', 'How to export your data or permanently delete your storefront account.', `
+You may export your personal data or delete your {{legalName}} customer account at any time.
+
+## Option 1: Self-serve inside your Account
+- Sign in to [My Account](/account#profile) and open the **Profile** tab.
+- Click **Download my data** to export a JSON copy of your profile and orders, or click **Delete account** to permanently delete your profile, saved addresses, wishlist and active sessions.
+
+## Option 2: Email request
+Send an email from your registered email address to {{grievanceEmail}} with the subject **Delete My Account**. Our privacy team verifies and processes the request within 7 working days.
+
+## What is removed vs legally retained
+- **Deleted or anonymized immediately:** your name, email address, phone number, Login ID, saved addresses, wishlist, saved cart drafts and active authentication tokens.
+- **Retained only under statutory law:** issued GST tax invoices and payment settlement records required under Indian tax & accounting law (up to 8 years), disconnected from active login or marketing.
 `),
 ];

@@ -347,6 +347,50 @@ test('Koncept Website Backend E2E, RBAC, Concurrency, Security & Stress Suite', 
     assert.equal(regVerify.user.email, regEmail);
   });
 
+  await t.test('4c. Policy endpoints, DPDP data export, and account deletion', async () => {
+    const idx = await (await fetch(`${WEB_BASE}/api/policies`)).json();
+    assert.ok(idx.seller?.legalName);
+    assert.ok(idx.policies.some((p) => p.slug === 'privacy-policy'));
+    assert.ok(idx.policies.some((p) => p.slug === 'data-safety'));
+    assert.ok(idx.policies.some((p) => p.slug === 'account-deletion'));
+
+    const priv = await (await fetch(`${WEB_BASE}/api/policies/privacy`)).json();
+    assert.equal(priv.slug, 'privacy-policy');
+    assert.ok(priv.renderedBody.includes('Data we collect'));
+
+    const delEmail = `dpdp-del-${Date.now()}@example.com`;
+    const reg = await (await fetch(`${WEB_BASE}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'DPDP Test', email: delEmail, password: 'DpdpUser@123' }),
+    })).json();
+    assert.ok(reg.token);
+
+    const exp = await (await fetch(`${WEB_BASE}/api/auth/export-data`, {
+      headers: { Authorization: `Bearer ${reg.token}` },
+    })).json();
+    assert.equal(exp.profile.email, delEmail);
+
+    const badDel = await fetch(`${WEB_BASE}/api/auth/delete-account`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${reg.token}` },
+      body: JSON.stringify({ password: 'wrong' }),
+    });
+    assert.equal(badDel.status, 401);
+
+    const okDel = await (await fetch(`${WEB_BASE}/api/auth/delete-account`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${reg.token}` },
+      body: JSON.stringify({ password: 'DpdpUser@123' }),
+    })).json();
+    assert.equal(okDel.deleted, true);
+
+    const afterMe = await fetch(`${WEB_BASE}/api/auth/me`, {
+      headers: { Authorization: `Bearer ${reg.token}` },
+    });
+    assert.equal(afterMe.status, 401);
+  });
+
   await t.test('5. Balanced rate limiting & gzip backup verification', async () => {
     const adminChecks = await Promise.all(
       Array.from({ length: 45 }, () => fetch(`${WEB_BASE}/api/admin/stats`, { headers: adminHeader }).then((r) => r.status))

@@ -483,4 +483,63 @@ r.post('/device-sync', requireUser, (req, res) => {
   res.json({ ok: true, user: publicUser(updated) });
 });
 
+r.get('/export-data', requireUser, (req, res) => {
+  const userEmail = String(req.user.email || '').toLowerCase();
+  const myOrders = col('orders')
+    .filter((o) => o.userId === req.user.id || (o.address?.email && String(o.address.email).toLowerCase() === userEmail))
+    .map((o) => ({
+      number: o.number,
+      invoiceNo: o.invoiceNo,
+      status: o.status,
+      total: o.total,
+      paymentStatus: o.paymentStatus,
+      createdAt: o.createdAt,
+      items: o.items,
+    }));
+  res.json({
+    exportedAt: new Date().toISOString(),
+    profile: publicUser(req.user),
+    orders: myOrders,
+  });
+});
+
+r.post('/delete-account', requireUser, async (req, res) => {
+  const u = req.user;
+  if (u.passwordHash) {
+    const pw = typeof req.body?.password === 'string' ? req.body.password : '';
+    if (!pw || !bcrypt.compareSync(pw, u.passwordHash)) {
+      return res.status(401).json({ error: 'Enter your current password to confirm account deletion.' });
+    }
+  } else {
+    const confirmEmail = clean(req.body?.confirmEmail).toLowerCase();
+    if (!confirmEmail || confirmEmail !== String(u.email || '').toLowerCase()) {
+      return res.status(400).json({ error: 'Type your account email address to confirm account deletion.' });
+    }
+  }
+  const archivedAt = new Date().toISOString();
+  update('users', u.id, {
+    name: 'Deleted User',
+    email: `deleted-${u.id}@deleted.invalid`,
+    loginId: '',
+    phone: '',
+    company: '',
+    gstin: '',
+    addresses: [],
+    wishlist: [],
+    savedLater: [],
+    recent: [],
+    drafts: {},
+    activityLog: [],
+    active: false,
+    deletedAt: archivedAt,
+  });
+  for (const rRow of [...col('resets')]) {
+    if (rRow.userId === u.id || String(rRow.email || '').toLowerCase() === String(u.email || '').toLowerCase()) {
+      remove('resets', rRow.id);
+    }
+  }
+  await revokeRequestToken(req);
+  res.json({ ok: true, deleted: true, deletedAt: archivedAt });
+});
+
 export default r;

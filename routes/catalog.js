@@ -355,6 +355,57 @@ r.get('/posts/:slug', (req, res) => {
 });
 
 // ---------- Content pages ----------
+const POLICY_ALIASES = {
+  privacy: 'privacy-policy',
+  'privacy-policy': 'privacy-policy',
+  terms: 'terms-and-conditions',
+  'terms-and-conditions': 'terms-and-conditions',
+  refund: 'refund-cancellation-policy',
+  'refund-policy': 'refund-cancellation-policy',
+  'refund-cancellation': 'refund-cancellation-policy',
+  'refund-cancellation-policy': 'refund-cancellation-policy',
+  shipping: 'shipping-policy',
+  'shipping-policy': 'shipping-policy',
+  'cookie-policy': 'cookie-policy',
+  disclaimer: 'disclaimer',
+  'artwork-ip-policy': 'artwork-ip-policy',
+  'grievance-redressal': 'grievance-redressal',
+  'data-safety': 'data-safety',
+  'account-deletion': 'account-deletion',
+};
+
+function sellerCompliance(s = getSettings()) {
+  return {
+    legalName: s.legalName || s.storeName || 'Koncept Print',
+    storeName: s.storeName || 'Koncept Print',
+    gstin: s.gstin || '',
+    address: s.address || '',
+    email: s.email || '',
+    phone: s.phone || '',
+    grievanceName: s.grievanceName || 'Grievance Officer — Koncept Print Studio',
+    grievanceEmail: s.grievanceEmail || s.email || 'konceptprinters@gmail.com',
+    grievancePhone: s.grievancePhone || s.phone || '',
+    policyUpdated: s.policyUpdated || '2026-12-14',
+  };
+}
+
+function interpolatePolicyBody(raw, s) {
+  const info = sellerCompliance(s);
+  const map = {
+    storeName: info.storeName,
+    legalName: info.legalName,
+    email: info.email,
+    phone: info.phone,
+    address: info.address || 'India',
+    gstin: info.gstin || 'Available on issued tax invoices',
+    grievanceName: info.grievanceName,
+    grievanceEmail: info.grievanceEmail,
+    grievancePhone: info.grievancePhone,
+    updated: info.policyUpdated,
+  };
+  return String(raw || '').replace(/\{\{(\w+)\}\}/g, (_, k) => map[k] ?? '');
+}
+
 r.get('/pages', (_req, res) => {
   res.json(col('pages').filter((p) => p.published).sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
     .map(({ slug, title, group, summary, showInFooter, updatedAt }) => ({ slug, title, group, summary, showInFooter, updatedAt })));
@@ -362,6 +413,42 @@ r.get('/pages', (_req, res) => {
 r.get('/pages/:slug', (req, res) => {
   const p = col('pages').find((x) => x.slug === req.params.slug && x.published);
   p ? res.json(p) : res.status(404).json({ error: 'Page not found' });
+});
+
+r.get('/policies', (req, res) => {
+  setCdnCacheHeader(req, res, 60, 300);
+  const s = getSettings();
+  const seller = sellerCompliance(s);
+  const storeBase = (process.env.STORE_URL || 'https://konceptprint-website-frontend.vercel.app').replace(/\/$/, '');
+  const legal = col('pages')
+    .filter((p) => p.published && p.group === 'legal')
+    .sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
+    .map(({ slug, title, summary, updatedAt }) => ({
+      slug,
+      title,
+      summary: summary || '',
+      updatedAt: seller.policyUpdated || (updatedAt ? String(updatedAt).slice(0, 10) : ''),
+      url: `${storeBase}/policies/${slug}`,
+    }));
+  res.json({ policyUpdated: seller.policyUpdated, seller, policies: legal });
+});
+
+r.get('/policies/:slug', (req, res) => {
+  setCdnCacheHeader(req, res, 60, 300);
+  const raw = String(req.params.slug || '').trim().toLowerCase();
+  const slug = POLICY_ALIASES[raw] || raw;
+  const p = col('pages').find((x) => x.slug === slug && x.published);
+  if (!p) return res.status(404).json({ error: 'Policy not found' });
+  const s = getSettings();
+  const seller = sellerCompliance(s);
+  const storeBase = (process.env.STORE_URL || 'https://konceptprint-website-frontend.vercel.app').replace(/\/$/, '');
+  res.json({
+    ...p,
+    renderedBody: interpolatePolicyBody(p.body, s),
+    seller,
+    updatedAt: seller.policyUpdated || (p.updatedAt ? String(p.updatedAt).slice(0, 10) : ''),
+    url: `${storeBase}/policies/${p.slug}`,
+  });
 });
 
 const PIN_STATES = [
