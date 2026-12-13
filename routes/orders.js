@@ -7,7 +7,7 @@ import {
   withTransaction, atomicStockDelta, writeOutboxEvent, runIdempotent, upsertRowDirect,
 } from '../lib/db.js';
 import { optionalUser, requireUser, readTokenFromReq, signToken, publicUser } from '../lib/auth.js';
-import { consumeCheckoutVerification, findLogin } from './auth.js';
+import { consumeCheckoutVerification, findLogin, mergeDeviceIntoUser } from './auth.js';
 import { buildQuote, financialYear } from '../lib/commerce.js';
 import { adjustStock } from '../lib/stock.js';
 import { sendMail } from '../lib/mailer.js';
@@ -344,8 +344,10 @@ r.post('/', optionalUser, rateLimit({ tier: 'order', windowMs: 10 * 60e3, max: 4
           ...(pw.length >= 6 && !account.passwordHash ? { passwordHash: bcrypt.hashSync(pw, 10) } : {}),
         });
       }
-      actingUser = account;
-      authPayload = { token: signToken({ sub: account.id, role: 'customer' }), user: publicUser(account) };
+      const did = String(req.body?.deviceId || req.headers['x-device-id'] || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+      const syncedAccount = did.length >= 8 ? (mergeDeviceIntoUser(account.id, did) || account) : account;
+      actingUser = syncedAccount;
+      authPayload = { token: signToken({ sub: syncedAccount.id, role: 'customer' }), user: publicUser(syncedAccount) };
     }
 
     const headerKey = req.headers['idempotency-key'] ? String(req.headers['idempotency-key']) : '';

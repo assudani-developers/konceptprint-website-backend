@@ -24,6 +24,60 @@ export const findLogin = (id) => {
   return col('users').find((u) => u.email === v || (u.loginId && u.loginId.toLowerCase() === v));
 };
 
+const normDeviceId = (raw) => {
+  const s = clean(raw).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+  return s.length >= 8 ? s : '';
+};
+
+const reqDeviceId = (req) => normDeviceId(req.body?.deviceId || req.query?.deviceId || req.headers['x-device-id'] || '');
+
+const mergeUniqueBy = (lists, keyFn, max = 25) => {
+  const map = new Map();
+  for (const arr of lists) {
+    if (!Array.isArray(arr)) continue;
+    for (const item of arr) {
+      if (item == null) continue;
+      const k = keyFn(item);
+      if (k && !map.has(k)) map.set(k, item);
+      if (map.size >= max) break;
+    }
+    if (map.size >= max) break;
+  }
+  return [...map.values()].slice(0, max);
+};
+
+export function mergeDeviceIntoUser(userId, deviceId, extra = {}) {
+  const user = findById('users', userId);
+  if (!user) return null;
+  const dev = deviceId ? col('deviceStates').find((x) => x.deviceId === deviceId) : null;
+  const wishlist = mergeUniqueBy([user.wishlist, extra.wishlist, dev?.wishlist], (x) => String(x), 200);
+  const savedLater = mergeUniqueBy([extra.savedLater, dev?.savedLater, user.savedLater], (x) => `${x.productId || ''}:${x.mode || 'print'}:${JSON.stringify(x.selections || {})}`, 25);
+  const recent = mergeUniqueBy([extra.recent, dev?.recent, user.recent], (x) => (typeof x === 'string' ? x : x.id || x.slug), 20);
+  const drafts = {};
+  const srcDrafts = { ...(user.drafts || {}), ...(dev?.drafts || {}), ...(extra.drafts && typeof extra.drafts === 'object' ? extra.drafts : {}) };
+  for (const [k, v] of Object.entries(srcDrafts).slice(0, 20)) {
+    if (v && typeof v === 'object') drafts[String(k).slice(0, 64)] = v;
+  }
+  const activityLog = [
+    ...(Array.isArray(extra.activityLog) ? extra.activityLog : []),
+    ...(Array.isArray(dev?.activityLog) ? dev.activityLog : []),
+    ...(Array.isArray(user.activityLog) ? user.activityLog : []),
+  ].slice(0, 40);
+
+  const updated = update('users', user.id, {
+    wishlist,
+    savedLater,
+    recent,
+    drafts,
+    activityLog,
+    ...(deviceId ? { lastDeviceId: deviceId } : {}),
+  });
+  if (dev) {
+    update('deviceStates', dev.id, { userId: user.id, syncedAt: new Date().toISOString() });
+  }
+  return updated;
+}
+
 function pruneExpiredOtps() {
   const now = Date.now();
   for (const row of [...col('resets')]) {
@@ -135,7 +189,8 @@ r.post('/email-otp/verify', otpLimiter, (req, res) => {
     if (!user) return res.status(404).json({ error: 'Account not found.' });
     if (user.active === false) return res.status(403).json({ error: 'This account is disabled.' });
     remove('resets', rec.id);
-    const updated = update('users', user.id, { lastLoginAt: new Date().toISOString(), emailVerified: true });
+    update('users', user.id, { lastLoginAt: new Date().toISOString(), emailVerified: true });
+    const updated = mergeDeviceIntoUser(user.id, reqDeviceId(req), req.body?.deviceState) || findById('users', user.id);
     return res.json({ ok: true, token: signToken({ sub: updated.id, role: 'customer' }), user: publicUser(updated) });
   }
 
@@ -179,7 +234,8 @@ r.post('/email-otp/verify', otpLimiter, (req, res) => {
     if (accountType === 'business') {
       insert('leads', { name, company, email, phone, source: 'Business signup', stage: 'new', value: 0, userId: user.id, tags: [] });
     }
-    return res.json({ ok: true, token: signToken({ sub: user.id, role: 'customer' }), user: publicUser(user) });
+    const mergedUser = mergeDeviceIntoUser(user.id, reqDeviceId(req), req.body?.deviceState) || user;
+    return res.json({ ok: true, token: signToken({ sub: mergedUser.id, role: 'customer' }), user: publicUser(mergedUser) });
   }
 
   // Checkout verification: issue a short-lived token tied to this email
@@ -224,7 +280,8 @@ r.post('/register', limiter, (req, res) => {
   if (accountType === 'business') {
     insert('leads', { name, company, email, phone, source: 'Business signup', stage: 'new', value: 0, userId: user.id, tags: [] });
   }
-  res.json({ token: signToken({ sub: user.id, role: 'customer' }), user: publicUser(user) });
+  const mergedUser = mergeDeviceIntoUser(user.id, reqDeviceId(req), req.body?.deviceState) || user;
+  res.json({ token: signToken({ sub: mergedUser.id, role: 'customer' }), user: publicUser(mergedUser) });
 });
 
 r.post('/login', limiter, (req, res) => {
@@ -237,7 +294,8 @@ r.post('/login', limiter, (req, res) => {
     return res.status(403).json({ error: 'Reseller portal access is currently paused by the store admin.' });
   }
   update('users', user.id, { lastLoginAt: new Date().toISOString() });
-  res.json({ token: signToken({ sub: user.id, role: 'customer' }), user: publicUser(user) });
+  const mergedUser = mergeDeviceIntoUser(user.id, reqDeviceId(req), req.body?.deviceState) || findById('users', user.id);
+  res.json({ token: signToken({ sub: mergedUser.id, role: 'customer' }), user: publicUser(mergedUser) });
 });
 
 // Forgot password: emails a 6-digit code valid for 15 minutes.
@@ -338,6 +396,80 @@ r.post('/wishlist/:productId', requireUser, (req, res) => {
   list.has(req.params.productId) ? list.delete(req.params.productId) : list.add(req.params.productId);
   update('users', req.user.id, { wishlist: [...list] });
   res.json([...list]);
+});
+
+// Device-level persistent state for guests + automatic merge on login/signup
+const deviceLimiter = rateLimit({ tier: 'device-state', windowMs: 60e3, max: 120, banAfterHits: 360, banSeconds: 300 });
+
+r.get('/device-state', deviceLimiter, (req, res) => {
+  const deviceId = reqDeviceId(req);
+  if (!deviceId) return res.status(400).json({ error: 'Valid deviceId required.' });
+  const dev = col('deviceStates').find((x) => x.deviceId === deviceId);
+  if (!dev) {
+    return res.json({ deviceId, wishlist: [], savedLater: [], recent: [], drafts: {}, activityLog: [] });
+  }
+  res.json({
+    deviceId: dev.deviceId,
+    wishlist: dev.wishlist || [],
+    savedLater: dev.savedLater || [],
+    recent: dev.recent || [],
+    drafts: dev.drafts || {},
+    activityLog: dev.activityLog || [],
+    updatedAt: dev.updatedAt,
+  });
+});
+
+r.put('/device-state', deviceLimiter, (req, res) => {
+  const deviceId = reqDeviceId(req);
+  if (!deviceId) return res.status(400).json({ error: 'Valid deviceId required.' });
+  const existing = col('deviceStates').find((x) => x.deviceId === deviceId);
+  const patch = {};
+  if (Array.isArray(req.body.wishlist)) patch.wishlist = [...new Set(req.body.wishlist.map((x) => String(x).slice(0, 64)))].slice(0, 200);
+  if (Array.isArray(req.body.savedLater)) patch.savedLater = req.body.savedLater.slice(0, 25);
+  if (Array.isArray(req.body.recent)) patch.recent = req.body.recent.slice(0, 20);
+  if (req.body.drafts && typeof req.body.drafts === 'object') {
+    const nextDrafts = { ...(existing?.drafts || {}) };
+    for (const [k, v] of Object.entries(req.body.drafts).slice(0, 20)) {
+      if (v && typeof v === 'object') nextDrafts[String(k).slice(0, 64)] = v;
+    }
+    patch.drafts = nextDrafts;
+  }
+  if (req.body.activity && typeof req.body.activity === 'object') {
+    const entry = {
+      type: clean(req.body.activity.type || 'visit').slice(0, 40),
+      path: clean(req.body.activity.path || '').slice(0, 160),
+      productId: clean(req.body.activity.productId || '').slice(0, 64),
+      at: new Date().toISOString(),
+    };
+    patch.activityLog = [entry, ...(existing?.activityLog || [])].slice(0, 40);
+  }
+
+  let saved;
+  if (existing) {
+    saved = update('deviceStates', existing.id, patch);
+  } else {
+    const all = col('deviceStates');
+    if (all.length > 2000) {
+      const oldest = [...all].sort((a, b) => String(a.updatedAt || '').localeCompare(String(b.updatedAt || ''))).slice(0, 100);
+      for (const old of oldest) remove('deviceStates', old.id);
+    }
+    saved = insert('deviceStates', {
+      deviceId,
+      wishlist: [],
+      savedLater: [],
+      recent: [],
+      drafts: {},
+      activityLog: [],
+      ...patch,
+    });
+  }
+  res.json({ ok: true, deviceId: saved.deviceId, updatedAt: saved.updatedAt });
+});
+
+r.post('/device-sync', requireUser, (req, res) => {
+  const deviceId = reqDeviceId(req);
+  const updated = mergeDeviceIntoUser(req.user.id, deviceId, req.body || {}) || req.user;
+  res.json({ ok: true, user: publicUser(updated) });
 });
 
 export default r;
