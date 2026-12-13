@@ -1,3 +1,6 @@
+import fs from 'fs';
+import path from 'path';
+import sharp from 'sharp';
 import { Router } from 'express';
 import { col, cursorPaginate, getSettings, insert, findById, update } from '../lib/db.js';
 import { optionalUser, requireUser } from '../lib/auth.js';
@@ -7,6 +10,7 @@ import { rateLimit } from '../lib/rateLimit.js';
 import { sendMail } from '../lib/mailer.js';
 import { getOrLoadWithStampedeGuard } from '../lib/infra/redisClient.js';
 import { getSeoContent } from '../lib/seoContentSeed.js';
+import { UPLOAD_DIR } from './uploads.js';
 
 const r = Router();
 r.use(optionalUser);
@@ -422,6 +426,38 @@ r.post('/contact', rateLimit({ windowMs: 60 * 60e3, max: 10 }), (req, res) => {
   insert('leads', { ...lead, message, city: s(b.city), source: INQUIRY[kind].source, stage: 'new', value: product && qty ? Math.round(unitPrice(product, qty) * qty) : 0, productId: product?.id || null, tags: INQUIRY[kind].tags });
   sendMail({ to: getSettings().email, subject: `New ${INQUIRY[kind].source.toLowerCase()} from ${lead.name}`, text: [lead.name, lead.company, lead.phone, lead.email, message].filter(Boolean).join('\n') });
   res.json({ ok: true });
+});
+
+const ogImgCache = new Map();
+r.get('/og-image', async (req, res) => {
+  try {
+    const raw = String(req.query.src || '').trim();
+    if (!raw.startsWith('/uploads/')) return res.status(400).send('Invalid image path');
+    const rel = raw.replace(/^\/uploads\/+/, '');
+    const root = path.resolve(UPLOAD_DIR);
+    const resolved = path.resolve(root, rel);
+    if (!resolved.startsWith(root + path.sep) || !fs.existsSync(resolved)) {
+      return res.status(404).send('Not found');
+    }
+    let buf = ogImgCache.get(resolved);
+    if (!buf) {
+      buf = await sharp(resolved)
+        .resize(1200, 630, { fit: 'contain', background: { r: 250, g: 248, b: 248, alpha: 1 } })
+        .jpeg({ quality: 84, mozjpeg: true })
+        .toBuffer();
+      if (ogImgCache.size >= 40) {
+        const firstKey = ogImgCache.keys().next().value;
+        if (firstKey) ogImgCache.delete(firstKey);
+      }
+      ogImgCache.set(resolved, buf);
+    }
+    res.setHeader('Content-Type', 'image/jpeg');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.setHeader('Cache-Control', 'public, max-age=2592000, stale-while-revalidate=86400');
+    res.send(buf);
+  } catch {
+    res.status(500).send('Image error');
+  }
 });
 
 export default r;
