@@ -31,14 +31,30 @@ export function categoryTree(id) {
   return ids;
 }
 
-export function ratingFor(productId) {
+export function buildRatingMap() {
+  const map = new Map();
+  for (const r of col('reviews')) {
+    if (r.status !== 'approved' || !r.productId) continue;
+    const entry = map.get(r.productId) || { sum: 0, count: 0 };
+    entry.sum += Number(r.rating) || 0;
+    entry.count += 1;
+    map.set(r.productId, entry);
+  }
+  return map;
+}
+
+export function ratingFor(productId, ratingsMap) {
+  if (ratingsMap) {
+    const entry = ratingsMap.get(productId);
+    return { rating: entry?.count ? Math.round((entry.sum / entry.count) * 10) / 10 : 0, reviews: entry?.count || 0 };
+  }
   const rs = col('reviews').filter((x) => x.productId === productId && x.status === 'approved');
   return { rating: rs.length ? Math.round((rs.reduce((a, x) => a + x.rating, 0) / rs.length) * 10) / 10 : 0, reviews: rs.length };
 }
 
 // Product as the current visitor should see it (reseller prices, rating, stock state).
-export const withMeta = (p, user) => {
-  const settings = getSettings();
+export const withMeta = (p, user, ctx = {}) => {
+  const settings = ctx.settings || getSettings();
   const view = priceView(p, user, settings);
   const priced = { ...p, ...view };
   const sorted = [...view.tiers].sort((a, b) => a.min - b.min);
@@ -48,10 +64,10 @@ export const withMeta = (p, user) => {
   const blank = blankSorted.length
     ? { blankMinQty: blankSorted[0].min, blankFrom: unitPrice(priced, blankSorted.at(-1).min, {}, 'blank'), blankStartingAt: unitPrice(priced, blankSorted[0].min, {}, 'blank') }
     : {};
-  const cat = col('categories').find((c) => c.id === p.categoryId);
+  const cat = ctx.catById ? ctx.catById.get(p.categoryId) : col('categories').find((c) => c.id === p.categoryId);
   return {
     ...pub,
-    ...ratingFor(p.id),
+    ...ratingFor(p.id, ctx.ratingsMap),
     category: cat ? { id: cat.id, slug: cat.slug, name: cat.name } : null,
     startingAt: unitPrice(priced, sorted[0]?.min || 1),
     lowestUnit: unitPrice(priced, sorted.at(-1)?.min || 1),
@@ -62,6 +78,15 @@ export const withMeta = (p, user) => {
     blankEnabled: settings.wholesaleEnabled !== false && !!blankSorted.length,
     ...blank,
   };
+};
+
+export const toCardProduct = (p) => {
+  const {
+    description, customFields, specs, highlights, relatedIds, fbtIds, blankTiers, retailTiers, tiers, quantities,
+    metaTitle, metaDescription, videoUrl, personalisationNote, options, sizes, tags, hsn, vendor, barcode, weight,
+    sizeGuideId, brand, ...rest
+  } = p;
+  return { ...rest, images: (p.images || []).slice(0, 2) };
 };
 
 r.get('/settings', async (req, res) => {
@@ -91,13 +116,19 @@ r.get('/categories', async (req, res) => {
 });
 
 r.get('/products', async (req, res) => {
-  setCdnCacheHeader(req, res, 20, 90);
+  setCdnCacheHeader(req, res, 30, 120);
   const cacheKey = !req.user ? `api:products:${JSON.stringify(req.query)}` : '';
   const buildProducts = () => {
     const { category, q, featured, corporate, sort, ids } = req.query;
+    const settings = getSettings();
+    const cats = col('categories');
+    const catById = new Map(cats.map((c) => [c.id, c]));
+    const ratingsMap = buildRatingMap();
+    const ctx = { settings, catById, ratingsMap };
+
     let list = col('products').filter((p) => p.active);
     if (category) {
-      const cat = col('categories').find((c) => c.slug === category || c.id === category);
+      const cat = cats.find((c) => c.slug === category || c.id === category);
       const idSet = cat ? categoryTree(cat.id) : new Set();
       list = list.filter((p) => idSet.has(p.categoryId));
     }
@@ -111,17 +142,21 @@ r.get('/products', async (req, res) => {
     if (q) {
       const terms = String(q).toLowerCase().split(/\s+/).filter(Boolean);
       list = list.filter((p) => {
-        const hay = [p.name, p.short, p.description, p.sku, col('categories').find((c) => c.id === p.categoryId)?.name].join(' ').toLowerCase();
+        const hay = [p.name, p.short, p.description, p.sku, catById.get(p.categoryId)?.name].join(' ').toLowerCase();
         return terms.every((t) => hay.includes(t) || hay.includes(t.replace(/s$/, '')));
       });
     }
-    let out = list.map((p) => withMeta(p, req.user));
+    let out = list.map((p) => withMeta(p, req.user, ctx));
     const max = Number(req.query.max);
     if (max > 0) out = out.filter((p) => p.startingAt * (p.minQty || 1) <= max);
     if (sort === 'price-asc') out.sort((a, b) => a.lowestUnit - b.lowestUnit);
     if (sort === 'price-desc') out.sort((a, b) => b.lowestUnit - a.lowestUnit);
     if (sort === 'popular') out.sort((a, b) => b.reviews - a.reviews || Number(b.featured) - Number(a.featured));
     if (sort === 'new') out.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+
+    if (req.query.view === 'card') {
+      out = out.map(toCardProduct);
+    }
 
     if (req.query.cursor || req.query.paginated === '1') {
       return cursorPaginate(out, {
@@ -130,6 +165,8 @@ r.get('/products', async (req, res) => {
         keyFn: (x) => String(x.createdAt || ''),
       });
     }
+    const lim = Number(req.query.limit);
+    if (lim > 0) out = out.slice(0, Math.min(2000, lim));
     return out;
   };
 

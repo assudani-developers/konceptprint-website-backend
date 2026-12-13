@@ -11,6 +11,7 @@ import {
   securityHeadersMiddleware,
 } from './lib/infra/security.js';
 import { closeRedis, createSmartRateLimiter, getQueueStats, isRedisReady } from './lib/infra/redisClient.js';
+import { compressionMiddleware } from './lib/infra/compress.js';
 import { requestObservabilityMiddleware } from './lib/infra/observability.js';
 import { crawlMonitorMiddleware } from './lib/infra/crawlLog.js';
 import { initRealtime } from './lib/infra/realtime.js';
@@ -62,6 +63,7 @@ app.use((req, res, next) => {
   next();
 });
 app.use(securityHeadersMiddleware());
+app.use(compressionMiddleware());
 app.use(corsMiddleware());
 app.use(express.json({ limit: '1mb', verify: (req, _res, buf) => { req.rawBody = buf; } }));
 app.use(express.urlencoded({ extended: false }));
