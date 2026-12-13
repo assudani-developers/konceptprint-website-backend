@@ -6,6 +6,7 @@ import path from 'path';
 import { col, findById, insert, update, remove, slugify, getSettings } from '../lib/db.js';
 import { UPLOAD_DIR } from './uploads.js';
 import { getCrawlStats } from '../lib/infra/crawlLog.js';
+import { cloudinaryConfigured, deleteCloudinaryResource, listCloudinaryResources } from '../lib/cloudinary.js';
 
 const r = Router();
 const str = (v, n = 500) => String(v ?? '').trim().slice(0, n);
@@ -87,7 +88,7 @@ const usedUrls = () => {
   const text = JSON.stringify([col('products'), col('categories'), col('posts'), col('sizeGuides'), col('pages'), getSettings()]);
   return text;
 };
-r.get('/media/library', (_req, res) => {
+r.get('/media/library', async (_req, res) => {
   const text = usedUrls();
   const list = (dir, prefix) => (fs.existsSync(dir) ? fs.readdirSync(dir) : [])
     .filter((f) => IMG_EXT.has(path.extname(f).toLowerCase()))
@@ -97,9 +98,45 @@ r.get('/media/library', (_req, res) => {
       return { name: f, url, size: st.size, modified: st.mtime.toISOString(), folder: prefix === '/uploads' ? 'uploads' : 'stock', inUse: text.includes(url) };
     })
     .sort((a, b) => b.modified.localeCompare(a.modified));
-  res.json([...list(UPLOAD_DIR, '/uploads'), ...list(path.join(UPLOAD_DIR, 'stock'), '/uploads/stock')]);
+
+  const cloudByUrl = new Map();
+  for (const a of col('mediaAssets')) {
+    cloudByUrl.set(a.url, {
+      name: a.name || path.basename(a.publicId || a.url),
+      url: a.url,
+      publicId: a.publicId || '',
+      resourceType: a.resourceType || 'image',
+      size: Number(a.size) || 0,
+      modified: a.createdAt || new Date().toISOString(),
+      folder: 'cloudinary',
+      inUse: text.includes(a.url),
+    });
+  }
+  if (cloudinaryConfigured()) {
+    try {
+      const remote = await listCloudinaryResources({ prefix: 'koncept-website', maxResults: 120 });
+      for (const rItem of remote) {
+        if (!cloudByUrl.has(rItem.url)) {
+          cloudByUrl.set(rItem.url, { ...rItem, folder: 'cloudinary', inUse: text.includes(rItem.url) });
+        }
+      }
+    } catch {}
+  }
+
+  const cloudList = [...cloudByUrl.values()].sort((a, b) => String(b.modified).localeCompare(String(a.modified)));
+  res.json([...cloudList, ...list(UPLOAD_DIR, '/uploads'), ...list(path.join(UPLOAD_DIR, 'stock'), '/uploads/stock')]);
 });
-r.delete('/media/library/:name', managerOnly, (req, res) => {
+r.delete('/media/library/:name', managerOnly, async (req, res) => {
+  const publicId = String(req.query.publicId || '').trim();
+  if (publicId) {
+    const asset = col('mediaAssets').find((a) => a.publicId === publicId);
+    if (asset && usedUrls().includes(asset.url) && req.query.force !== '1') {
+      return res.status(409).json({ error: 'This image is used on the site. Replace it there first.' });
+    }
+    await deleteCloudinaryResource(publicId, asset?.resourceType || 'image');
+    if (asset) remove('mediaAssets', asset.id);
+    return res.json({ ok: true });
+  }
   const name = path.basename(String(req.params.name || ''));
   if (!name || !IMG_EXT.has(path.extname(name).toLowerCase())) return res.status(400).json({ error: 'Not an image file.' });
   const file = path.join(UPLOAD_DIR, name);

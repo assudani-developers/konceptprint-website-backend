@@ -4,6 +4,8 @@ import multer from 'multer';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { convertFileToWebp, isRasterImageExt } from '../lib/imageWebp.js';
+import { cloudinaryConfigured, uploadFileToCloudinary } from '../lib/cloudinary.js';
+import { insert } from '../lib/db.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const UPLOAD_DIR = path.join(__dirname, '..', 'uploads');
@@ -60,14 +62,53 @@ r.post('/', rateLimit({ windowMs: 10 * 60e3, max: 40 }), (req, res) => {
       return res.status(400).json({ error: 'Uploaded file content does not match its extension.' });
     }
     try {
+      let localPath = req.file.path;
+      let finalSize = req.file.size;
+      let format = ext.replace('.', '');
       if (isRasterImageExt(ext)) {
         const out = await convertFileToWebp(req.file.path);
-        return res.json({ url: `/uploads/${out.filename}`, name: req.file.originalname, size: out.size, format: 'webp' });
+        localPath = out.filePath;
+        finalSize = out.size;
+        format = 'webp';
+      }
+
+      if (cloudinaryConfigured()) {
+        const cloudRes = await uploadFileToCloudinary(localPath, {
+          filename: path.basename(localPath),
+          folder: 'koncept-website/artwork',
+          mimeType: req.file.mimetype || 'application/octet-stream',
+        });
+        fs.unlink(localPath, () => {});
+        if (cloudRes?.url) {
+          try {
+            insert('mediaAssets', {
+              name: req.file.originalname,
+              url: cloudRes.url,
+              publicId: cloudRes.publicId,
+              resourceType: cloudRes.resourceType,
+              folder: 'artwork',
+              size: cloudRes.bytes || finalSize,
+              format: cloudRes.format || format,
+            });
+          } catch {}
+          return res.json({
+            url: cloudRes.url,
+            publicId: cloudRes.publicId,
+            name: req.file.originalname,
+            size: cloudRes.bytes || finalSize,
+            format: cloudRes.format || format,
+            storage: 'cloudinary',
+          });
+        }
+      }
+
+      if (isRasterImageExt(ext)) {
+        return res.json({ url: `/uploads/${path.basename(localPath)}`, name: req.file.originalname, size: finalSize, format: 'webp' });
       }
       res.json({ url: `/uploads/${req.file.filename}`, name: req.file.originalname, size: req.file.size });
     } catch {
       fs.unlink(req.file.path, () => {});
-      return res.status(400).json({ error: 'Invalid or corrupted image file.' });
+      return res.status(400).json({ error: 'Invalid or failed upload.' });
     }
   });
 });

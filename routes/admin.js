@@ -12,6 +12,7 @@ import plus from './adminPlus.js';
 import content from './adminContent.js';
 import { upload, UPLOAD_DIR } from './uploads.js';
 import { convertFileToWebp, isRasterImageExt, saveBufferAsWebp } from '../lib/imageWebp.js';
+import { cloudinaryConfigured, listCloudinaryResources, uploadBufferToCloudinary, uploadFileToCloudinary } from '../lib/cloudinary.js';
 import { ORDER_STATUSES, restoreStock } from './orders.js';
 import { QUOTE_STATUSES } from './quotes.js';
 import { ratingFor } from './catalog.js';
@@ -513,7 +514,7 @@ r.get('/settings', (_req, res) => {
   res.json({ ...s, seoGuides: seoContent.guides, seoSolutions: seoContent.solutions });
 });
 r.put('/settings', managerOnly, async (req, res) => {
-  const text = ['logo', 'logoAlt', 'favicon', 'storeName', 'tagline', 'phone', 'whatsapp', 'email', 'address', 'announcement', 'announcementCode', 'offerPopupBadge', 'offerPopupTitle', 'offerPopupSubtitle', 'offerPopupCode', 'offerPopupCtaLabel', 'offerPopupCtaHref', 'offerPopupImage', 'offerPopupImageAlt', 'offerPopupExpiresAt', 'instagram', 'facebook', 'linkedin', 'gstin', 'invoicePrefix', 'defaultHsn', 'bankDetails', 'upiId', 'returnPolicy', 'storeState', 'legalName', 'grievanceName', 'grievanceEmail', 'grievancePhone', 'policyUpdated', 'maintenanceMessage', 'youtube', 'twitter', 'pinterest', 'gaId', 'gtmId', 'metaPixelId', 'metaCapiToken', 'razorpayKeyId', 'razorpayKeySecret', 'razorpayWebhookSecret', 'shiprocketEmail', 'shiprocketPassword', 'shiprocketPickup', 'shiprocketPickupPincode', 'shiprocketWebhookSecret', 'googleVerification', 'bingVerification', 'brandColor', 'accentColor', 'headerCtaLabel', 'headerCtaHref', 'footerAbout', 'copyrightText', 'whatsappButtonText'];
+  const text = ['logo', 'logoAlt', 'favicon', 'storeName', 'tagline', 'phone', 'whatsapp', 'email', 'address', 'announcement', 'announcementCode', 'offerPopupBadge', 'offerPopupTitle', 'offerPopupSubtitle', 'offerPopupCode', 'offerPopupCtaLabel', 'offerPopupCtaHref', 'offerPopupImage', 'offerPopupImageAlt', 'offerPopupExpiresAt', 'instagram', 'facebook', 'linkedin', 'gstin', 'invoicePrefix', 'defaultHsn', 'bankDetails', 'upiId', 'returnPolicy', 'storeState', 'legalName', 'grievanceName', 'grievanceEmail', 'grievancePhone', 'policyUpdated', 'maintenanceMessage', 'youtube', 'twitter', 'pinterest', 'gaId', 'gtmId', 'metaPixelId', 'metaCapiToken', 'razorpayKeyId', 'razorpayKeySecret', 'razorpayWebhookSecret', 'shiprocketEmail', 'shiprocketPassword', 'shiprocketPickup', 'shiprocketPickupPincode', 'shiprocketWebhookSecret', 'cloudinaryCloudName', 'cloudinaryApiKey', 'cloudinaryApiSecret', 'googleVerification', 'bingVerification', 'brandColor', 'accentColor', 'headerCtaLabel', 'headerCtaHref', 'footerAbout', 'copyrightText', 'whatsappButtonText'];
   const numeric = ['gstRate', 'freeShippingAbove', 'shippingFee', 'businessDiscount', 'resellerDiscount', 'bulkQuoteMin', 'codFee', 'codMaxOrder', 'codAdvancePct', 'prepaidDiscountPct', 'unpaidCancelMinutes', 'abandonedAfterMinutes', 'offerPopupDelayMs'];
   const patch = {};
   for (const k of text) if (k in req.body) patch[k] = str(req.body[k], 500);
@@ -654,7 +655,7 @@ r.put('/pages/:id', managerOnly, (req, res) => {
 });
 r.delete('/pages/:id', managerOnly, (req, res) => res.json({ ok: remove('pages', req.params.id) }));
 
-// ---------- Image upload & media library (stored on this server in /uploads) ----------
+// ---------- Image upload & media library (Cloudinary CDN primary + local /uploads fallback) ----------
 const IMG_EXT = new Set(['.png', '.jpg', '.jpeg', '.webp', '.svg', '.avif', '.gif']);
 r.post('/upload', (req, res) => {
   upload(['.png', '.jpg', '.jpeg', '.webp', '.svg', '.avif', '.gif'], 8).single('file')(req, res, async (err) => {
@@ -662,9 +663,39 @@ r.post('/upload', (req, res) => {
     if (!req.file) return res.status(400).json({ error: 'No file received.' });
     const ext = path.extname(req.file.originalname).toLowerCase();
     try {
+      let localPath = req.file.path;
+      let finalSize = req.file.size;
+      let format = ext.replace('.', '');
       if (isRasterImageExt(ext)) {
         const out = await convertFileToWebp(req.file.path);
-        return res.json({ url: `/uploads/${out.filename}`, format: 'webp', size: out.size });
+        localPath = out.filePath;
+        finalSize = out.size;
+        format = 'webp';
+      }
+
+      if (cloudinaryConfigured()) {
+        const cloudRes = await uploadFileToCloudinary(localPath, {
+          filename: path.basename(localPath),
+          folder: 'koncept-website/media',
+          mimeType: req.file.mimetype || 'image/webp',
+        });
+        fs.unlink(localPath, () => {});
+        if (cloudRes?.url) {
+          insert('mediaAssets', {
+            name: req.file.originalname,
+            url: cloudRes.url,
+            publicId: cloudRes.publicId,
+            resourceType: cloudRes.resourceType,
+            folder: 'cloudinary',
+            size: cloudRes.bytes || finalSize,
+            format: cloudRes.format || format,
+          });
+          return res.json({ url: cloudRes.url, publicId: cloudRes.publicId, format: cloudRes.format || format, size: cloudRes.bytes || finalSize, storage: 'cloudinary' });
+        }
+      }
+
+      if (isRasterImageExt(ext)) {
+        return res.json({ url: `/uploads/${path.basename(localPath)}`, format: 'webp', size: finalSize });
       }
       res.json({ url: `/uploads/${req.file.filename}` });
     } catch {
@@ -674,7 +705,7 @@ r.post('/upload', (req, res) => {
   });
 });
 
-r.get('/media', (_req, res) => {
+r.get('/media', async (_req, res) => {
   const listFiles = (dir, prefix) => {
     if (!fs.existsSync(dir)) return [];
     return fs.readdirSync(dir)
@@ -682,9 +713,19 @@ r.get('/media', (_req, res) => {
       .map((f) => ({ name: f, url: `${prefix}/${f}` }))
       .reverse();
   };
-  const uploads = listFiles(UPLOAD_DIR, '/uploads');
+  const localUploads = listFiles(UPLOAD_DIR, '/uploads');
+  let cloudUploads = col('mediaAssets').filter((x) => x.resourceType !== 'raw').map((x) => ({ name: x.name, url: x.url, publicId: x.publicId }));
+  if (cloudinaryConfigured()) {
+    try {
+      const remote = await listCloudinaryResources({ prefix: 'koncept-website', maxResults: 100 });
+      const seen = new Set(cloudUploads.map((x) => x.url));
+      for (const rItem of remote) {
+        if (!seen.has(rItem.url)) cloudUploads.push({ name: rItem.name, url: rItem.url, publicId: rItem.publicId });
+      }
+    } catch {}
+  }
   const stock = listFiles(path.join(UPLOAD_DIR, 'stock'), '/uploads/stock');
-  res.json({ uploads, stock });
+  res.json({ uploads: [...cloudUploads, ...localUploads], stock });
 });
 
 r.get('/stock-search', async (req, res) => {
@@ -728,12 +769,36 @@ r.post('/import-image', async (req, res) => {
         .replace(/<foreignObject[\s\S]*?>[\s\S]*?<\/foreignObject>/gi, '')
         .replace(/\son[a-z]+\s*=\s*(['"])[\s\S]*?\1/gi, '')
         .replace(/javascript:/gi, '');
+      if (cloudinaryConfigured()) {
+        const cloudRes = await uploadBufferToCloudinary(Buffer.from(cleaned, 'utf8'), {
+          filename: `${randBase}.svg`,
+          folder: 'koncept-website/media',
+          resourceType: 'image',
+          mimeType: 'image/svg+xml',
+        });
+        if (cloudRes?.url) {
+          insert('mediaAssets', { name: `${base}.svg`, url: cloudRes.url, publicId: cloudRes.publicId, resourceType: 'image', folder: 'cloudinary', size: cloudRes.bytes, format: 'svg' });
+          return res.json({ url: cloudRes.url, publicId: cloudRes.publicId, storage: 'cloudinary' });
+        }
+      }
       const filename = `${randBase}.svg`;
       fs.mkdirSync(UPLOAD_DIR, { recursive: true });
       fs.writeFileSync(path.join(UPLOAD_DIR, filename), cleaned, 'utf8');
       return res.json({ url: `/uploads/${filename}` });
     }
     const out = await saveBufferAsWebp(buf, UPLOAD_DIR, randBase);
+    if (cloudinaryConfigured()) {
+      const cloudRes = await uploadFileToCloudinary(out.filePath, {
+        filename: out.filename,
+        folder: 'koncept-website/media',
+        mimeType: 'image/webp',
+      });
+      fs.unlink(out.filePath, () => {});
+      if (cloudRes?.url) {
+        insert('mediaAssets', { name: out.filename, url: cloudRes.url, publicId: cloudRes.publicId, resourceType: 'image', folder: 'cloudinary', size: cloudRes.bytes || out.size, format: 'webp' });
+        return res.json({ url: cloudRes.url, publicId: cloudRes.publicId, format: 'webp', size: cloudRes.bytes || out.size, storage: 'cloudinary' });
+      }
+    }
     res.json({ url: `/uploads/${out.filename}`, format: 'webp', size: out.size });
   } catch {
     res.status(400).json({ error: 'Failed to download or convert image from that URL.' });
