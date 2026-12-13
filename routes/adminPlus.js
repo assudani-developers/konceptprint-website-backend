@@ -21,7 +21,7 @@ import { buildQuote } from '../lib/commerce.js';
 import { round2 } from '../lib/pricing.js';
 import { notifyCustomer } from '../lib/notify.js';
 import { sendMail, getSmtpConfig } from '../lib/mailer.js';
-import { renderOtpEmail } from '../lib/emailTemplates.js';
+import { renderNotificationEmail, renderOtpEmail, renderPromotionalEmail } from '../lib/emailTemplates.js';
 import { ORDER_STATUSES, createOrder, restoreStock } from './orders.js';
 import { reconcileOrder } from './payments.js';
 
@@ -267,7 +267,21 @@ r.post('/orders/:id/refund', managerOnly, async (req, res) => {
   }
   if (req.body.restock && !o.stockRestored) restoreStock(o);
   update('orders', o.id, { refundDue: false });
-  sendMail({ to: o.address.email, subject: `Refund for order ${o.number}`, text: `Hi ${o.address.name},\n\nWe have refunded ₹${amount} for order ${o.number}${reason ? ` (${reason})` : ''}. It usually reaches your account in 5–7 working days.\n\n— Koncept Print` });
+  sendMail({
+    to: o.address.email,
+    subject: `Refund processed for order ${o.number} — Koncept Print`,
+    text: `Hi ${o.address.name},\n\nWe have refunded ₹${amount} for order ${o.number}${reason ? ` (${reason})` : ''}. It usually reaches your account in 5–7 working days.\n\n— Koncept Print`,
+    html: renderNotificationEmail({
+      eyebrow: 'Refund Confirmation',
+      title: `Refund of ₹${Number(amount).toLocaleString('en-IN')} initiated`,
+      intro: `Hi ${o.address.name || 'there'}, your refund for order ${o.number} has been processed and usually reflects within 5–7 working days.`,
+      rows: [
+        { label: 'Order Number', value: o.number },
+        { label: 'Refund Amount', value: `₹${Number(amount).toLocaleString('en-IN')}` },
+        ...(reason ? [{ label: 'Note', value: reason }] : []),
+      ],
+    }),
+  });
   res.json(findById('orders', o.id));
 });
 r.post('/orders/:id/reconcile', async (req, res) => {
@@ -430,7 +444,22 @@ r.post('/carts/:id/remind', (req, res) => {
   if (!c) return res.status(404).json({ error: 'Not found' });
   if (!c.email) return res.status(400).json({ error: 'No email on this checkout. Use WhatsApp instead.' });
   const url = `${process.env.STORE_URL || 'http://localhost:3000'}/cart?restore=${c.id}`;
-  sendMail({ to: c.email, subject: 'You left something in your cart', text: `Hi ${c.name || 'there'},\n\nYour cart at Koncept Print is saved. Pick up where you left off:\n${url}\n\n${str(req.body.message, 500)}\n\nQuestions? Just reply to this email.` });
+  const msgExtra = str(req.body.message, 500);
+  sendMail({
+    to: c.email,
+    subject: 'You left custom prints in your Koncept Print cart',
+    text: `Hi ${c.name || 'there'},\n\nYour cart at Koncept Print is saved. Pick up where you left off:\n${url}\n\n${msgExtra}\n\nQuestions? Just reply to this email.`,
+    html: renderNotificationEmail({
+      eyebrow: 'Saved Cart Reminder',
+      title: 'Your custom print selection is waiting',
+      intro: `Hi ${c.name || 'there'}, we saved the items in your cart so you can complete your order anytime without starting over.${msgExtra ? ` ${msgExtra}` : ''}`,
+      rows: [
+        { label: 'Saved Items', value: `${c.items?.length || 1} product(s)` },
+      ],
+      ctaLabel: 'Restore My Cart',
+      ctaHref: url,
+    }),
+  });
   res.json(update('carts', c.id, { remindedAt: new Date().toISOString(), reminders: (c.reminders || 0) + 1 }));
 });
 r.delete('/carts/:id', (req, res) => res.json({ ok: remove('carts', req.params.id) }));
@@ -508,6 +537,149 @@ r.post('/backup', ownerOnly, async (_req, res, next) => {
   } catch (err) {
     next(err);
   }
+});
+
+// ---------- Promotional Email Campaigns Studio ----------
+function resolveCampaignAudience(audience = 'all', customEmailsRaw = '') {
+  const users = col('users').filter((u) => u.active !== false && /^\S+@\S+\.\S+$/.test(u.email || ''));
+  const leads = col('leads').filter((l) => /^\S+@\S+\.\S+$/.test(l.email || ''));
+  const byEmail = new Map();
+  const push = (email, name = '') => {
+    const e = String(email || '').trim().toLowerCase();
+    if (/^\S+@\S+\.\S+$/.test(e) && !byEmail.has(e)) byEmail.set(e, { email: e, name: String(name || '').trim() });
+  };
+
+  if (audience === 'custom') {
+    String(customEmailsRaw || '')
+      .split(/[\s,;]+/)
+      .map((x) => x.trim())
+      .filter(Boolean)
+      .forEach((e) => push(e, ''));
+  } else if (audience === 'leads') {
+    leads.forEach((l) => push(l.email, l.name));
+  } else if (audience === 'retail') {
+    users.filter((u) => !['business', 'reseller'].includes(u.accountType)).forEach((u) => push(u.email, u.name));
+  } else if (audience === 'business') {
+    users.filter((u) => u.accountType === 'business').forEach((u) => push(u.email, u.name));
+  } else if (audience === 'reseller') {
+    users.filter((u) => u.accountType === 'reseller').forEach((u) => push(u.email, u.name));
+  } else {
+    users.forEach((u) => push(u.email, u.name));
+    leads.forEach((l) => push(l.email, l.name));
+  }
+  return [...byEmail.values()];
+}
+
+r.get('/campaigns', (_req, res) => {
+  const cfg = getSmtpConfig();
+  res.json({
+    campaigns: col('emailCampaigns').slice(0, 60),
+    audienceCounts: {
+      all: resolveCampaignAudience('all').length,
+      retail: resolveCampaignAudience('retail').length,
+      business: resolveCampaignAudience('business').length,
+      reseller: resolveCampaignAudience('reseller').length,
+      leads: resolveCampaignAudience('leads').length,
+    },
+    smtp: { configured: cfg.configured, host: cfg.host, user: cfg.user },
+  });
+});
+
+r.post('/campaigns/preview', (req, res) => {
+  const b = req.body || {};
+  const html = renderPromotionalEmail({
+    theme: str(b.theme, 20) || 'royal',
+    badge: str(b.badge, 50),
+    headline: str(b.headline, 160) || 'Fresh custom prints from Koncept Studio',
+    subtitle: str(b.subtitle, 220),
+    body: String(b.body || '').slice(0, 4000),
+    offerCode: str(b.offerCode, 30),
+    offerNote: str(b.offerNote, 120),
+    imageUrl: str(b.imageUrl, 500),
+    ctaLabel: str(b.ctaLabel, 40) || 'Shop Offer Now',
+    ctaHref: str(b.ctaHref, 240) || '/products',
+    recipientName: str(b.recipientName, 60) || 'Aarav',
+  });
+  const recipientsCount = resolveCampaignAudience(b.audience, b.customEmails).length;
+  res.json({ html, recipientsCount });
+});
+
+r.post('/campaigns/test', managerOnly, async (req, res) => {
+  const b = req.body || {};
+  const to = str(b.testEmail || req.admin.email || getSettings().email, 160).toLowerCase();
+  if (!/^\S+@\S+\.\S+$/.test(to)) return res.status(400).json({ error: 'Enter a valid test recipient email.' });
+  const cfg = getSmtpConfig();
+  if (!cfg.configured) return res.status(400).json({ error: 'SMTP is not configured yet.' });
+  const subject = str(b.subject, 160) || str(b.headline, 160) || 'Koncept Print Promotion';
+  const html = renderPromotionalEmail({
+    theme: str(b.theme, 20) || 'royal',
+    badge: str(b.badge, 50),
+    headline: str(b.headline, 160) || subject,
+    subtitle: str(b.subtitle, 220),
+    body: String(b.body || '').slice(0, 4000),
+    offerCode: str(b.offerCode, 30),
+    offerNote: str(b.offerNote, 120),
+    imageUrl: str(b.imageUrl, 500),
+    ctaLabel: str(b.ctaLabel, 40) || 'Shop Offer Now',
+    ctaHref: str(b.ctaHref, 240) || '/products',
+    recipientName: req.admin?.name || 'Partner',
+  });
+  const text = `${b.headline || subject}\n\n${b.subtitle || ''}\n\n${b.body || ''}${b.offerCode ? `\n\nCode: ${String(b.offerCode).toUpperCase()}` : ''}`.trim();
+  const rMail = await sendMail({ to, subject: `[TEST] ${subject}`, text, html });
+  if (!rMail.sent) return res.status(502).json({ error: rMail.error || 'Test email delivery failed.' });
+  res.json({ ok: true, to });
+});
+
+r.post('/campaigns/send', managerOnly, async (req, res) => {
+  const b = req.body || {};
+  const cfg = getSmtpConfig();
+  if (!cfg.configured) return res.status(400).json({ error: 'SMTP credentials are missing.' });
+  const subject = str(b.subject, 160);
+  const headline = str(b.headline, 160);
+  if (!subject || !headline) return res.status(400).json({ error: 'Subject line and headline are required.' });
+  const recipients = resolveCampaignAudience(b.audience, b.customEmails).slice(0, 250);
+  if (!recipients.length) return res.status(400).json({ error: 'No valid recipient emails found for this audience.' });
+
+  let sentCount = 0;
+  let failedCount = 0;
+  let lastError = '';
+  for (const rcp of recipients) {
+    const html = renderPromotionalEmail({
+      theme: str(b.theme, 20) || 'royal',
+      badge: str(b.badge, 50),
+      headline,
+      subtitle: str(b.subtitle, 220),
+      body: String(b.body || '').slice(0, 4000),
+      offerCode: str(b.offerCode, 30),
+      offerNote: str(b.offerNote, 120),
+      imageUrl: str(b.imageUrl, 500),
+      ctaLabel: str(b.ctaLabel, 40) || 'Shop Offer Now',
+      ctaHref: str(b.ctaHref, 240) || '/products',
+      recipientName: rcp.name,
+    });
+    const text = `${headline}\n\n${b.subtitle || ''}\n\n${b.body || ''}${b.offerCode ? `\n\nCode: ${String(b.offerCode).toUpperCase()}` : ''}`.trim();
+    const out = await sendMail({ to: rcp.email, subject, text, html });
+    if (out.sent) sentCount += 1;
+    else {
+      failedCount += 1;
+      if (out.error) lastError = out.error;
+    }
+    if (recipients.length > 1) await new Promise((rWait) => setTimeout(rWait, 120));
+  }
+
+  const campaign = insert('emailCampaigns', {
+    subject,
+    headline,
+    theme: str(b.theme, 20) || 'royal',
+    audience: str(b.audience, 30) || 'all',
+    offerCode: str(b.offerCode, 30).toUpperCase(),
+    recipientCount: recipients.length,
+    sentCount,
+    failedCount,
+    lastError,
+    createdBy: req.admin.name,
+  });
+  res.json({ ok: sentCount > 0, campaign });
 });
 
 export default r;

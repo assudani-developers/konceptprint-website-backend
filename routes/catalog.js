@@ -8,6 +8,7 @@ import { unitPrice, priceView, round2 } from '../lib/pricing.js';
 import { findCoupon, checkCoupon, priceLines } from '../lib/commerce.js';
 import { rateLimit } from '../lib/rateLimit.js';
 import { sendMail } from '../lib/mailer.js';
+import { renderNotificationEmail } from '../lib/emailTemplates.js';
 import { getOrLoadWithStampedeGuard } from '../lib/infra/redisClient.js';
 import { getSeoContent } from '../lib/seoContentSeed.js';
 import { UPLOAD_DIR } from './uploads.js';
@@ -424,7 +425,22 @@ r.post('/contact', rateLimit({ windowMs: 60 * 60e3, max: 10 }), (req, res) => {
   const subject = s(b.subject, 80);
   const message = [subject && `Topic: ${subject}`, product && `Product: ${product.name}${qty ? ` × ${qty}` : ''}`, s(b.deadline, 40) && `Needed by: ${s(b.deadline, 40)}`, lead.message].filter(Boolean).join('\n');
   insert('leads', { ...lead, message, city: s(b.city), source: INQUIRY[kind].source, stage: 'new', value: product && qty ? Math.round(unitPrice(product, qty) * qty) : 0, productId: product?.id || null, tags: INQUIRY[kind].tags });
-  sendMail({ to: getSettings().email, subject: `New ${INQUIRY[kind].source.toLowerCase()} from ${lead.name}`, text: [lead.name, lead.company, lead.phone, lead.email, message].filter(Boolean).join('\n') });
+  sendMail({
+    to: getSettings().email,
+    subject: `New ${INQUIRY[kind].source.toLowerCase()} from ${lead.name}`,
+    text: [lead.name, lead.company, lead.phone, lead.email, message].filter(Boolean).join('\n'),
+    html: renderNotificationEmail({
+      eyebrow: INQUIRY[kind].source,
+      title: `New inquiry from ${lead.name}`,
+      intro: message || 'New customer inquiry received from the storefront.',
+      rows: [
+        { label: 'Name', value: lead.name },
+        ...(lead.company ? [{ label: 'Company', value: lead.company }] : []),
+        ...(lead.phone ? [{ label: 'Phone', value: lead.phone }] : []),
+        ...(lead.email ? [{ label: 'Email', value: lead.email }] : []),
+      ],
+    }),
+  });
   res.json({ ok: true });
 });
 

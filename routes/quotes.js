@@ -3,6 +3,7 @@ import { col, insert, code } from '../lib/db.js';
 import { optionalUser, requireUser } from '../lib/auth.js';
 import { rateLimit } from '../lib/rateLimit.js';
 import { sendMail } from '../lib/mailer.js';
+import { renderNotificationEmail } from '../lib/emailTemplates.js';
 import { getSettings } from '../lib/db.js';
 
 const r = Router();
@@ -32,7 +33,22 @@ r.post('/', optionalUser, rateLimit({ windowMs: 60 * 60e3, max: 15 }), (req, res
     value: Number(String(q.budget).replace(/[^\d]/g, '')) || 0, quoteId: quote.id, userId: req.user?.id || null, tags: ['bulk'],
     message: q.items.map((i) => `${i.product} × ${i.qty}`).join(', '),
   });
-  sendMail({ to: getSettings().email, subject: `New bulk quote ${quote.number} — ${q.company}`, text: q.items.map((i) => `${i.product} × ${i.qty}`).join('\n') });
+  sendMail({
+    to: getSettings().email,
+    subject: `New bulk quote ${quote.number} — ${q.company}`,
+    text: q.items.map((i) => `${i.product} × ${i.qty}`).join('\n'),
+    html: renderNotificationEmail({
+      eyebrow: 'New Bulk RFQ Alert',
+      title: `Quote ${quote.number} from ${q.company}`,
+      intro: `${q.contactName} submitted a bulk printing quotation request.`,
+      rows: [
+        { label: 'Company', value: q.company },
+        { label: 'Contact', value: `${q.contactName} · ${q.phone}` },
+        { label: 'Email', value: q.email },
+        { label: 'Requested Items', value: q.items.map((i) => `${i.product} × ${i.qty}`).join(', ') },
+      ],
+    }),
+  });
   res.json({ quote });
 });
 
