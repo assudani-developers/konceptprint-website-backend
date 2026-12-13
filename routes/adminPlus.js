@@ -5,7 +5,7 @@ import { Router } from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import bcrypt from 'bcryptjs';
-import { col, findById, insert, update, remove, getSettings, slugify, uid, getPool, getSnapshot } from '../lib/db.js';
+import { col, findById, insert, update, remove, getSettings, slugify, uid, getPool, getPoolStats, getOutboxStats, retryFailedOutbox, getSnapshot } from '../lib/db.js';
 import { VALID_ROLES, normalizeRole } from '../lib/infra/rbac.js';
 import { runJsonBackup } from '../lib/infra/backup.js';
 import { publicUser } from '../lib/auth.js';
@@ -14,7 +14,9 @@ import { recordPayment, syncOrderPayment } from '../lib/payments.js';
 import { phonepeConfigured, refund as phonepeRefund, newTxnId } from '../lib/phonepe.js';
 import { razorpayConfigured, refundRazorpayPayment } from '../lib/razorpay.js';
 import { calculatePartialRefund } from '../lib/orderStateMachine.js';
-import { enqueueJob, getQueueStats } from '../lib/infra/redisClient.js';
+import { cacheDelPrefix, enqueueJob, getAllCircuitBreakers, getCacheStats, getQueueStats, resetCircuitBreaker } from '../lib/infra/redisClient.js';
+import { getLatencySummary } from '../lib/infra/observability.js';
+import { nudgeOutboxDispatcher } from '../lib/workers.js';
 import { buildQuote } from '../lib/commerce.js';
 import { round2 } from '../lib/pricing.js';
 import { notifyCustomer } from '../lib/notify.js';
@@ -310,6 +312,40 @@ r.post('/orders/:id/shiprocket', async (req, res) => {
 
 r.get('/queue/status', async (_req, res) => {
   res.json(await getQueueStats());
+});
+
+r.get('/observability', managerOnly, async (_req, res) => {
+  const [queue, outbox] = await Promise.all([getQueueStats(), getOutboxStats()]);
+  const mem = process.memoryUsage();
+  res.json({
+    latency: getLatencySummary(),
+    cache: getCacheStats(),
+    dbPool: getPoolStats(),
+    queue,
+    outbox,
+    circuitBreakers: getAllCircuitBreakers(),
+    memoryMb: {
+      rss: Math.round(mem.rss / 1048576),
+      heapUsed: Math.round(mem.heapUsed / 1048576),
+      heapTotal: Math.round(mem.heapTotal / 1048576),
+    },
+  });
+});
+
+r.post('/cache/clear', managerOnly, async (_req, res) => {
+  await cacheDelPrefix('api:');
+  res.json({ ok: true, cache: getCacheStats() });
+});
+
+r.post('/circuit-breakers/:provider/reset', managerOnly, (req, res) => {
+  const provider = str(req.params.provider, 40);
+  res.json({ ok: true, provider, breaker: resetCircuitBreaker(provider) });
+});
+
+r.post('/outbox/retry', managerOnly, async (_req, res) => {
+  const requeued = await retryFailedOutbox();
+  await nudgeOutboxDispatcher().catch(() => {});
+  res.json({ ok: true, requeued, outbox: await getOutboxStats() });
 });
 
 // ---------- Orders: manual (draft) orders & bulk actions ----------

@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { findById, update, col, getSettings, upsertRowDirect } from '../lib/db.js';
+import { findById, update, col, getSettings, upsertRowDirect, withTransaction, writeOutboxEvent } from '../lib/db.js';
 import { createPayment, verifyCallback, phonepeConfigured, checkStatus, newTxnId } from '../lib/phonepe.js';
 import {
   razorpayConfigured,
@@ -13,7 +13,8 @@ import { recordPayment, syncOrderPayment } from '../lib/payments.js';
 import { rateLimit } from '../lib/rateLimit.js';
 import { restoreStock } from './orders.js';
 import { round2 } from '../lib/pricing.js';
-import { enqueueJob } from '../lib/infra/redisClient.js';
+import { currentRequestId } from '../lib/infra/observability.js';
+import { nudgeOutboxDispatcher } from '../lib/workers.js';
 
 const r = Router();
 
@@ -42,11 +43,16 @@ function amountToCollect(o) {
   return due;
 }
 
-function enqueueFulfilmentOnPaid(before, after) {
+async function enqueueFulfilmentOnPaid(before, after) {
   if (!after || before?.paymentStatus === 'paid' || after.paymentStatus !== 'paid') return;
-  enqueueJob('shiprocket_create', { orderId: after.id });
-  enqueueJob('meta_capi', { orderId: after.id, eventName: 'Purchase', eventId: after.metaEventId || `kp_purchase_${after.id}` });
-  enqueueJob('wa_order_confirm', { orderId: after.id, mode: 'confirm' });
+  const correlationId = currentRequestId() || '';
+  const eventId = after.metaEventId || `kp_purchase_${after.id}`;
+  await withTransaction(async (client) => {
+    await writeOutboxEvent(client, { eventType: 'shiprocket_create', aggregateId: after.id, payload: { orderId: after.id }, correlationId });
+    await writeOutboxEvent(client, { eventType: 'meta_capi', aggregateId: after.id, payload: { orderId: after.id, eventName: 'Purchase', eventId }, correlationId });
+    await writeOutboxEvent(client, { eventType: 'wa_order_confirm', aggregateId: after.id, payload: { orderId: after.id, mode: 'confirm' }, correlationId });
+  }).catch(() => {});
+  nudgeOutboxDispatcher().catch(() => {});
 }
 
 r.post('/phonepe/initiate', rateLimit({ windowMs: 10 * 60e3, max: 20 }), async (req, res) => {
@@ -131,7 +137,7 @@ r.post('/razorpay/verify', rateLimit({ tier: 'rzp-verify', windowMs: 60e3, max: 
     }
     const after = findById('orders', o.id);
     await upsertRowDirect('orders', after).catch(() => {});
-    enqueueFulfilmentOnPaid(before, after);
+    await enqueueFulfilmentOnPaid(before, after);
   }
   const latest = findById('orders', o.id);
   const { internalNote, idempotencyKey, ...pub } = latest;
@@ -185,7 +191,7 @@ r.post('/razorpay/webhook', async (req, res) => {
     }
     const after = findById('orders', linkedOrder.id);
     await upsertRowDirect('orders', after).catch(() => {});
-    enqueueFulfilmentOnPaid(before, after);
+    await enqueueFulfilmentOnPaid(before, after);
   } else if (eventName === 'payment.failed' && payEntity) {
     const failId = rzpPayId || rzpOrderId;
     if (failId && !col('payments').some((p) => p.txnId === failId && p.status === 'failed')) {
@@ -270,7 +276,7 @@ export async function reconcileOrder(orderId) {
   const after = syncOrderPayment(orderId);
   if (after) {
     await upsertRowDirect('orders', after).catch(() => {});
-    enqueueFulfilmentOnPaid(before, after);
+    await enqueueFulfilmentOnPaid(before, after);
   }
   return after;
 }

@@ -11,6 +11,7 @@ import {
   securityHeadersMiddleware,
 } from './lib/infra/security.js';
 import { closeRedis, createSmartRateLimiter, getQueueStats, isRedisReady } from './lib/infra/redisClient.js';
+import { requestObservabilityMiddleware } from './lib/infra/observability.js';
 import { crawlMonitorMiddleware } from './lib/infra/crawlLog.js';
 import { initRealtime } from './lib/infra/realtime.js';
 import { runJsonBackup } from './lib/infra/backup.js';
@@ -24,17 +25,21 @@ import adminRoutes from './routes/admin.js';
 import paymentRoutes, { sweepUnpaid } from './routes/payments.js';
 import shippingRoutes from './routes/shipping.js';
 import { createWaRouter, createWaWebhookRouter } from './routes/wa.js';
-import { registerBackgroundWorkers } from './lib/workers.js';
+import { registerBackgroundWorkers, startOutboxDispatcher, stopOutboxDispatcher } from './lib/workers.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BACKUP_DIR = process.env.BACKUP_DIR || path.join(__dirname, '..', 'backups');
 
 await loadDb();
 registerBackgroundWorkers();
+startOutboxDispatcher(15000);
 
 const app = express();
 const server = http.createServer(app);
 initRealtime(server, { verifyToken: verifyJwt });
+
+let isShuttingDown = false;
+let activeHttpRequests = 0;
 
 export const errorTracker = createErrorTracker({
   serviceName: 'website-backend',
@@ -45,6 +50,17 @@ export const errorTracker = createErrorTracker({
 
 app.disable('x-powered-by');
 app.set('trust proxy', 'loopback');
+app.use(requestObservabilityMiddleware());
+app.use((req, res, next) => {
+  if (isShuttingDown && req.path !== '/api/health') {
+    res.setHeader('Connection', 'close');
+    return res.status(503).json({ error: 'Server is gracefully restarting. Please retry shortly.' });
+  }
+  activeHttpRequests += 1;
+  res.on('finish', () => { activeHttpRequests = Math.max(0, activeHttpRequests - 1); });
+  res.on('close', () => { activeHttpRequests = Math.max(0, activeHttpRequests - 1); });
+  next();
+});
 app.use(securityHeadersMiddleware());
 app.use(corsMiddleware());
 app.use(express.json({ limit: '1mb', verify: (req, _res, buf) => { req.rawBody = buf; } }));
@@ -58,11 +74,15 @@ app.use('/uploads', express.static(UPLOAD_DIR, {
     res.setHeader('Content-Security-Policy', "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; media-src 'self'");
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.setHeader('Cache-Control', 'public, max-age=2592000, stale-while-revalidate=86400');
   },
 }));
 
 app.get('/', (_req, res) => res.json({ service: 'Koncept Print API', health: '/api/health' }));
 app.get('/api/health', async (_req, res) => {
+  if (isShuttingDown) {
+    return res.status(503).json({ ok: false, draining: true, activeRequests: activeHttpRequests });
+  }
   let pgOk = false;
   try {
     await getPool().query('SELECT 1');
@@ -99,20 +119,42 @@ app.use((req, res) => res.status(404).json({ error: `No route ${req.method} ${re
 app.use(errorTracker.middleware);
 
 const PORT = Number(process.env.PORT) || 5050;
-server.listen(PORT, () => console.log(`Koncept Print API (PG + Redis + Socket.io) -> http://localhost:${PORT}`));
+server.listen(PORT, () => {
+  console.log(`Koncept Print API (PG + Redis + Socket.io) -> http://localhost:${PORT}`);
+  if (typeof process.send === 'function') process.send('ready');
+});
 
 // Background tasks: payment reconciliation + rolling gzip DB backup
-setInterval(() => sweepUnpaid().catch((e) => console.error('Payment sweep failed:', e.message)), 5 * 60e3).unref();
-setInterval(() => {
+const sweepTimer = setInterval(() => sweepUnpaid().catch((e) => console.error('Payment sweep failed:', e.message)), 5 * 60e3);
+sweepTimer.unref?.();
+const backupTimer = setInterval(() => {
   runJsonBackup({ backupDir: BACKUP_DIR, serviceName: 'website-backend', getSnapshot }).catch((e) => console.error('Backup failed:', e.message));
-}, 6 * 3600e3).unref();
+}, 6 * 3600e3);
+backupTimer.unref?.();
 
 async function shutdown(sig) {
-  console.log(`[website-backend] shutting down (${sig})...`);
-  server.closeAllConnections?.();
-  server.close();
+  if (isShuttingDown) return;
+  isShuttingDown = true;
+  console.log(`[website-backend] graceful shutdown started (${sig}), waiting for in-flight requests...`);
+  clearInterval(sweepTimer);
+  clearInterval(backupTimer);
+  stopOutboxDispatcher();
+
+  await new Promise((resolve) => {
+    const forceTimer = setTimeout(() => {
+      server.closeAllConnections?.();
+      resolve();
+    }, 10000);
+    server.close(() => {
+      clearTimeout(forceTimer);
+      resolve();
+    });
+    server.closeIdleConnections?.();
+  });
+
   await close();
   await closeRedis();
+  console.log('[website-backend] clean exit.');
   process.exit(0);
 }
 process.on('SIGINT', () => shutdown('SIGINT'));

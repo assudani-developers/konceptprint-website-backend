@@ -175,6 +175,20 @@ CREATE TABLE IF NOT EXISTS collections (
   PRIMARY KEY (col_name, id)
 );
 
+CREATE TABLE IF NOT EXISTS outbox_events (
+  id TEXT PRIMARY KEY,
+  event_type TEXT NOT NULL,
+  aggregate_id TEXT DEFAULT '',
+  payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+  correlation_id TEXT DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'pending',
+  attempts INT NOT NULL DEFAULT 0,
+  next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  last_error TEXT DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  dispatched_at TIMESTAMPTZ
+);
+
 -- Indexes for fast lookups & minimal DB CPU/IO bill
 CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users (LOWER(email));
 CREATE UNIQUE INDEX IF NOT EXISTS idx_users_login_id ON users (LOWER(login_id)) WHERE login_id IS NOT NULL AND login_id <> '';
@@ -182,11 +196,14 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_admins_email ON admins (LOWER(email));
 CREATE UNIQUE INDEX IF NOT EXISTS idx_categories_slug ON categories (slug);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_products_slug ON products (slug);
 CREATE INDEX IF NOT EXISTS idx_products_category ON products (category_id, active);
+CREATE INDEX IF NOT EXISTS idx_products_cat_created_id ON products (category_id, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_products_active_created_id ON products (active, created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_products_featured ON products (featured, active);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_number ON orders (order_number);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_idem ON orders (idempotency_key) WHERE idempotency_key IS NOT NULL AND idempotency_key <> '';
 CREATE INDEX IF NOT EXISTS idx_orders_user_created ON orders (user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_orders_status_created ON orders (status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_orders_payment_status_created ON orders (payment_status, status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_orders_email ON orders (LOWER(customer_email));
 CREATE INDEX IF NOT EXISTS idx_payments_order ON payments (order_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_payments_txn ON payments (txn_id) WHERE txn_id IS NOT NULL AND txn_id <> '';
@@ -197,6 +214,7 @@ CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs (created_at DESC
 CREATE INDEX IF NOT EXISTS idx_collections_name_created ON collections (col_name, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_collections_name_slug ON collections (col_name, slug) WHERE slug <> '';
 CREATE INDEX IF NOT EXISTS idx_collections_name_status ON collections (col_name, status) WHERE status <> '';
+CREATE INDEX IF NOT EXISTS idx_outbox_pending ON outbox_events (status, next_attempt_at, created_at) WHERE status IN ('pending', 'failed');
 
 -- Seed Koncept Print RBAC Roles & Granular Permissions
 INSERT INTO roles (id, name, description) VALUES

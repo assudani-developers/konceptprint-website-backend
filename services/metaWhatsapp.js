@@ -29,31 +29,29 @@ export function getMetaConfig(waRoot = {}) {
 
 async function metaRequest(cfg, url, options = {}) {
   try {
-    return await runWithResilience('meta_whatsapp', async () => {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 15000);
-      try {
-        const res = await fetch(url, {
-          ...options,
-          signal: controller.signal,
-          headers: {
-            Authorization: `Bearer ${cfg.accessToken}`,
-            ...(options.body && !(options.body instanceof FormData) ? { 'Content-Type': 'application/json' } : {}),
-            ...(options.headers || {}),
-          },
-        });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok) {
-          const e = data?.error || {};
-          const msg = e.error_data?.details ? `${e.message} (${e.error_data.details})` : e.user_msg || e.message || `Meta API HTTP ${res.status}`;
-          if (res.status >= 500 || res.status === 429) throw new Error(msg);
-          return { ok: false, status: res.status, error: msg, data };
+    return await runWithResilience('meta_whatsapp', async ({ signal }) => {
+      const res = await fetch(url, {
+        ...options,
+        signal,
+        headers: {
+          Authorization: `Bearer ${cfg.accessToken}`,
+          ...(options.body && !(options.body instanceof FormData) ? { 'Content-Type': 'application/json' } : {}),
+          ...(options.headers || {}),
+        },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const e = data?.error || {};
+        const msg = e.error_data?.details ? `${e.message} (${e.error_data.details})` : e.user_msg || e.message || `Meta API HTTP ${res.status}`;
+        if (res.status >= 500 || res.status === 429) {
+          const err = new Error(msg);
+          err.status = res.status;
+          throw err;
         }
-        return { ok: true, status: res.status, data };
-      } finally {
-        clearTimeout(timer);
+        return { ok: false, status: res.status, error: msg, data };
       }
-    }, { maxAttempts: 3, baseDelayMs: 400, failureThreshold: 5, resetMs: 60e3 });
+      return { ok: true, status: res.status, data };
+    }, { maxAttempts: 3, baseDelayMs: 2000, failureThreshold: 10, resetMs: 120e3, timeoutMs: 9000 });
   } catch (err) {
     return { ok: false, status: 0, error: err.message || 'Meta API request failed' };
   }

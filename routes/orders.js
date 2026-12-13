@@ -3,8 +3,8 @@ import bcrypt from 'bcryptjs';
 import { Router } from 'express';
 import { renderInvoicePdfBuffer } from '../lib/invoicePdf.js';
 import {
-  col, insert, findById, getSettings, setSettings, code, update,
-  withTransaction, atomicStockDelta, runIdempotent, upsertRowDirect,
+  col, insert, findById, getSettings, setSettings, code, uid, update,
+  withTransaction, atomicStockDelta, writeOutboxEvent, runIdempotent, upsertRowDirect,
 } from '../lib/db.js';
 import { optionalUser, requireUser, readTokenFromReq, signToken, publicUser } from '../lib/auth.js';
 import { consumeCheckoutVerification, findLogin } from './auth.js';
@@ -16,7 +16,9 @@ import { round2 } from '../lib/pricing.js';
 import { ORDER_STATUSES, assertOrderTransition } from '../lib/orderStateMachine.js';
 import { assessCodEligibility, recordCodVelocity } from '../lib/codShield.js';
 import { emitRealtime } from '../lib/infra/realtime.js';
-import { acquireLock, enqueueJob } from '../lib/infra/redisClient.js';
+import { currentRequestId } from '../lib/infra/observability.js';
+import { acquireLock } from '../lib/infra/redisClient.js';
+import { nudgeOutboxDispatcher } from '../lib/workers.js';
 
 export { ORDER_STATUSES };
 const r = Router();
@@ -102,10 +104,16 @@ export async function createOrderAtomic(body, user, { by = 'customer', allowAnyM
       const advance = method === 'cod' && q.payment.cod.advancePct ? Math.round((q.totals.total * q.payment.cod.advancePct) / 100) : 0;
       const now = new Date().toISOString();
 
+      const orderId = uid();
+      const orderNumber = code('KP');
+      const correlationId = currentRequestId() || '';
+
       const orderDoc = {
-        number: code('KP'),
+        id: orderId,
+        number: orderNumber,
         invoiceNo: nextInvoiceNo(),
         viewToken: crypto.randomBytes(16).toString('hex'),
+        metaEventId: `kp_purchase_${orderId}`,
         idempotencyKey: key || undefined,
         cartId: s(body.cartId).slice(0, 64) || undefined,
         userId: user?.id || null,
@@ -131,16 +139,49 @@ export async function createOrderAtomic(body, user, { by = 'customer', allowAnyM
         timeline: [{ status: 'placed', at: now, note: by === 'customer' ? 'Order placed' : `Order created by ${by}` }],
       };
 
+      const list = q.lines.map((l) => `• ${l.name}${l.mode === 'blank' ? ' (blank)' : ''} × ${l.qty} — ₹${l.total}`).join('\n');
+      const payLine = ['phonepe', 'razorpay'].includes(method) ? 'Complete the online payment to confirm your order.'
+        : method === 'cod' ? (advance ? `Pay an advance of ₹${advance} online to confirm; the rest on delivery.` : 'Pay on delivery after WhatsApp confirmation.')
+          : method === 'credit' ? 'Payment on your account terms.' : "We'll share a UPI link after you approve the design proof.";
+
+      const outboxEvents = [];
+      if (method === 'cod') {
+        outboxEvents.push({ eventType: 'wa_order_confirm', payload: { orderId, mode: 'cod_verify' } });
+      } else if (!['phonepe', 'razorpay'].includes(method)) {
+        outboxEvents.push({ eventType: 'wa_order_confirm', payload: { orderId, mode: 'confirm' } });
+        outboxEvents.push({ eventType: 'meta_capi', payload: { orderId, eventName: 'Purchase', eventId: `kp_purchase_${orderId}`, clientIp, userAgent } });
+      }
+      outboxEvents.push({
+        eventType: 'mail',
+        payload: {
+          to: addr.email,
+          subject: `Order ${orderNumber} received — ${settings.storeName || 'Koncept Print'}`,
+          text: `Hi ${addr.name},\n\nThanks for your order!\n\n${list}\n\nTotal: ₹${q.totals.total}\n${payLine}\n\nWe'll share a design proof before printing.\nTrack it here: ${process.env.STORE_URL || ''}/order/${orderId}`,
+        },
+      });
+      if (settings.email) {
+        outboxEvents.push({
+          eventType: 'mail',
+          payload: {
+            to: settings.email,
+            subject: `New order ${orderNumber} — ₹${q.totals.total} (${method.toUpperCase()})`,
+            text: `${addr.name} (${addr.phone}, ${addr.city})\n${list}`,
+          },
+        });
+      }
+
       try {
         await withTransaction(async (client) => {
           await atomicStockDelta(client, q.lines);
+          for (const ev of outboxEvents) {
+            await writeOutboxEvent(client, { eventType: ev.eventType, aggregateId: orderId, payload: ev.payload, correlationId });
+          }
         });
       } catch (err) {
         return { statusCode: err.status || 409, body: { error: err.message } };
       }
 
       const order = insert('orders', orderDoc);
-      update('orders', order.id, { metaEventId: `kp_purchase_${order.id}` });
       await upsertRowDirect('orders', findById('orders', order.id)).catch(() => {});
 
       for (const l of q.lines) {
@@ -162,30 +203,11 @@ export async function createOrderAtomic(body, user, { by = 'customer', allowAnyM
 
       if (method === 'cod') {
         await recordCodVelocity({ phone: addr.phone, ip: clientIp });
-        enqueueJob('wa_order_confirm', { orderId: order.id, mode: 'cod_verify' });
-      } else if (!['phonepe', 'razorpay'].includes(method)) {
-        enqueueJob('wa_order_confirm', { orderId: order.id, mode: 'confirm' });
-        enqueueJob('meta_capi', { orderId: order.id, eventName: 'Purchase', eventId: `kp_purchase_${order.id}`, clientIp, userAgent });
       }
 
+      nudgeOutboxDispatcher().catch(() => {});
       emitRealtime('admins', 'order:created', { id: order.id, number: order.number, total: order.total, status: order.status });
       emitRealtime('admins', 'stock:changed', { orderId: order.id });
-
-      const list = q.lines.map((l) => `• ${l.name}${l.mode === 'blank' ? ' (blank)' : ''} × ${l.qty} — ₹${l.total}`).join('\n');
-      const payLine = ['phonepe', 'razorpay'].includes(method) ? 'Complete the online payment to confirm your order.'
-        : method === 'cod' ? (advance ? `Pay an advance of ₹${advance} online to confirm; the rest on delivery.` : 'Pay on delivery after WhatsApp confirmation.')
-          : method === 'credit' ? 'Payment on your account terms.' : "We'll share a UPI link after you approve the design proof.";
-
-      enqueueJob('mail', {
-        to: addr.email,
-        subject: `Order ${order.number} received — ${settings.storeName || 'Koncept Print'}`,
-        text: `Hi ${addr.name},\n\nThanks for your order!\n\n${list}\n\nTotal: ₹${order.total}\n${payLine}\n\nWe'll share a design proof before printing.\nTrack it here: ${process.env.STORE_URL || ''}/order/${order.id}`,
-      });
-      enqueueJob('mail', {
-        to: settings.email,
-        subject: `New order ${order.number} — ₹${order.total} (${method.toUpperCase()})`,
-        text: `${addr.name} (${addr.phone}, ${addr.city})\n${list}`,
-      });
 
       return { statusCode: 200, body: { order: findById('orders', order.id) } };
     } finally {

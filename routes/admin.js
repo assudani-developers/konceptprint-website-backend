@@ -2,7 +2,7 @@ import { Router } from 'express';
 import fs from 'fs';
 import path from 'path';
 import bcrypt from 'bcryptjs';
-import { col, findById, insert, update, remove, getSettings, setSettings, slugify, getPool } from '../lib/db.js';
+import { col, cursorPaginate, findById, insert, update, remove, getSettings, setSettings, slugify, getPool } from '../lib/db.js';
 import { requireAdmin, signToken, publicUser, revokeRequestToken } from '../lib/auth.js';
 import { getPermissionsForRole, requirePermission } from '../lib/infra/rbac.js';
 import { adjustStock } from '../lib/stock.js';
@@ -279,6 +279,9 @@ r.get('/orders', (req, res) => {
     const s = String(q).toLowerCase();
     list = list.filter((o) => [o.number, o.address.name, o.address.phone, o.address.email, o.company].join(' ').toLowerCase().includes(s));
   }
+  if (req.query.cursor || req.query.paginated === '1') {
+    return res.json(cursorPaginate(list, { cursor: req.query.cursor || '', limit: Number(req.query.limit) || 40 }));
+  }
   res.json(list);
 });
 r.get('/orders/:id', (req, res) => {
@@ -511,7 +514,7 @@ r.get('/settings', (_req, res) => {
 });
 r.put('/settings', managerOnly, async (req, res) => {
   const text = ['logo', 'logoAlt', 'favicon', 'storeName', 'tagline', 'phone', 'whatsapp', 'email', 'address', 'announcement', 'announcementCode', 'offerPopupBadge', 'offerPopupTitle', 'offerPopupSubtitle', 'offerPopupCode', 'offerPopupCtaLabel', 'offerPopupCtaHref', 'offerPopupImage', 'offerPopupImageAlt', 'offerPopupExpiresAt', 'instagram', 'facebook', 'linkedin', 'gstin', 'invoicePrefix', 'defaultHsn', 'bankDetails', 'upiId', 'returnPolicy', 'storeState', 'legalName', 'grievanceName', 'grievanceEmail', 'grievancePhone', 'policyUpdated', 'maintenanceMessage', 'youtube', 'twitter', 'pinterest', 'gaId', 'gtmId', 'metaPixelId', 'metaCapiToken', 'razorpayKeyId', 'razorpayKeySecret', 'razorpayWebhookSecret', 'shiprocketEmail', 'shiprocketPassword', 'shiprocketPickup', 'shiprocketPickupPincode', 'shiprocketWebhookSecret', 'googleVerification', 'bingVerification', 'brandColor', 'accentColor', 'headerCtaLabel', 'headerCtaHref', 'footerAbout', 'copyrightText', 'whatsappButtonText'];
-  const numeric = ['gstRate', 'freeShippingAbove', 'shippingFee', 'businessDiscount', 'resellerDiscount', 'bulkQuoteMin', 'codFee', 'codMaxOrder', 'codAdvancePct', 'prepaidDiscountPct', 'unpaidCancelMinutes', 'abandonedAfterMinutes'];
+  const numeric = ['gstRate', 'freeShippingAbove', 'shippingFee', 'businessDiscount', 'resellerDiscount', 'bulkQuoteMin', 'codFee', 'codMaxOrder', 'codAdvancePct', 'prepaidDiscountPct', 'unpaidCancelMinutes', 'abandonedAfterMinutes', 'offerPopupDelayMs'];
   const patch = {};
   for (const k of text) if (k in req.body) patch[k] = str(req.body[k], 500);
   for (const k of numeric) if (k in req.body) patch[k] = Number(req.body[k]) || 0;

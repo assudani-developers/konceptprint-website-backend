@@ -1,15 +1,24 @@
 import { Router } from 'express';
-import { col, getSettings, insert, findById, update } from '../lib/db.js';
+import { col, cursorPaginate, getSettings, insert, findById, update } from '../lib/db.js';
 import { optionalUser, requireUser } from '../lib/auth.js';
 import { unitPrice, priceView, round2 } from '../lib/pricing.js';
 import { findCoupon, checkCoupon, priceLines } from '../lib/commerce.js';
 import { rateLimit } from '../lib/rateLimit.js';
 import { sendMail } from '../lib/mailer.js';
-import { cacheGet, cacheSet } from '../lib/infra/redisClient.js';
+import { getOrLoadWithStampedeGuard } from '../lib/infra/redisClient.js';
 import { getSeoContent } from '../lib/seoContentSeed.js';
 
 const r = Router();
 r.use(optionalUser);
+
+const setCdnCacheHeader = (req, res, maxAge = 30, sMaxAge = 120) => {
+  if (!req.user) {
+    res.setHeader('Cache-Control', `public, max-age=${maxAge}, s-maxage=${sMaxAge}, stale-while-revalidate=300`);
+    res.setHeader('Vary', 'Authorization');
+  } else {
+    res.setHeader('Cache-Control', 'private, no-store');
+  }
+};
 
 // A category plus all of its sub-categories (any depth).
 export function categoryTree(id) {
@@ -55,87 +64,104 @@ export const withMeta = (p, user) => {
   };
 };
 
-r.get('/settings', async (_req, res) => {
-  const cached = await cacheGet('api:settings');
-  if (cached) return res.json(cached);
-  const s = getSettings();
-  const keys = ['logo', 'logoAlt', 'favicon', 'storeName', 'tagline', 'phone', 'whatsapp', 'email', 'address', 'gstRate', 'freeShippingAbove', 'shippingFee', 'businessDiscount', 'resellerDiscount', 'bulkQuoteMin', 'retailEnabled', 'businessEnabled', 'resellerEnabled', 'wholesaleEnabled', 'bulkQuotesEnabled', 'reviewsEnabled', 'couponsEnabled', 'maintenanceMode', 'maintenanceMessage', 'announcement', 'announcementCode', 'offerPopupEnabled', 'offerPopupBadge', 'offerPopupTitle', 'offerPopupSubtitle', 'offerPopupCode', 'offerPopupCtaLabel', 'offerPopupCtaHref', 'offerPopupImage', 'offerPopupImageAlt', 'offerPopupExpiresAt', 'offers', 'seo', 'instagram', 'facebook', 'linkedin', 'gstin', 'heroWords', 'stats', 'testimonials', 'upiId', 'bankDetails', 'storeState', 'codEnabled', 'codFee', 'codMaxOrder', 'shippingZones', 'prepaidDiscountPct', 'home', 'legalName', 'grievanceName', 'grievanceEmail', 'grievancePhone', 'policyUpdated', 'youtube', 'twitter', 'pinterest', 'gaId', 'gtmId', 'metaPixelId', 'googleVerification', 'bingVerification', 'brandColor', 'accentColor', 'customCss', 'headerLinks', 'footerColumns', 'headerCtaLabel', 'headerCtaHref', 'footerAbout', 'copyrightText', 'whatsappButton', 'whatsappButtonText', 'blogEnabled', 'wishlistEnabled', 'sizeGuidesEnabled'];
-  const out = Object.fromEntries(keys.map((k) => [k, s[k]]));
-  await cacheSet('api:settings', out, 60);
+r.get('/settings', async (req, res) => {
+  setCdnCacheHeader(req, res, 30, 120);
+  const out = await getOrLoadWithStampedeGuard('api:settings', 60, () => {
+    const s = getSettings();
+    const keys = ['logo', 'logoAlt', 'favicon', 'storeName', 'tagline', 'phone', 'whatsapp', 'email', 'address', 'gstRate', 'freeShippingAbove', 'shippingFee', 'businessDiscount', 'resellerDiscount', 'bulkQuoteMin', 'retailEnabled', 'businessEnabled', 'resellerEnabled', 'wholesaleEnabled', 'bulkQuotesEnabled', 'reviewsEnabled', 'couponsEnabled', 'maintenanceMode', 'maintenanceMessage', 'announcement', 'announcementCode', 'offerPopupEnabled', 'offerPopupBadge', 'offerPopupTitle', 'offerPopupSubtitle', 'offerPopupCode', 'offerPopupCtaLabel', 'offerPopupCtaHref', 'offerPopupImage', 'offerPopupImageAlt', 'offerPopupExpiresAt', 'offerPopupDelayMs', 'offers', 'seo', 'instagram', 'facebook', 'linkedin', 'gstin', 'heroWords', 'stats', 'testimonials', 'upiId', 'bankDetails', 'storeState', 'codEnabled', 'codFee', 'codMaxOrder', 'shippingZones', 'prepaidDiscountPct', 'home', 'legalName', 'grievanceName', 'grievanceEmail', 'grievancePhone', 'policyUpdated', 'youtube', 'twitter', 'pinterest', 'gaId', 'gtmId', 'metaPixelId', 'googleVerification', 'bingVerification', 'brandColor', 'accentColor', 'customCss', 'headerLinks', 'footerColumns', 'headerCtaLabel', 'headerCtaHref', 'footerAbout', 'copyrightText', 'whatsappButton', 'whatsappButtonText', 'blogEnabled', 'wishlistEnabled', 'sizeGuidesEnabled'];
+    return Object.fromEntries(keys.map((k) => [k, s[k]]));
+  });
   res.json(out);
 });
 
-r.get('/seo-content', async (_req, res) => {
-  const cached = await cacheGet('api:seo-content');
-  if (cached) return res.json(cached);
-  const out = getSeoContent(getSettings());
-  await cacheSet('api:seo-content', out, 60);
+r.get('/seo-content', async (req, res) => {
+  setCdnCacheHeader(req, res, 60, 300);
+  const out = await getOrLoadWithStampedeGuard('api:seo-content', 120, () => getSeoContent(getSettings()));
   res.json(out);
 });
 
-r.get('/categories', async (_req, res) => {
-  const cached = await cacheGet('api:categories');
-  if (cached) return res.json(cached);
-  const products = col('products').filter((p) => p.active);
-  const out = col('categories').filter((c) => c.active).sort((a, b) => a.order - b.order)
-    .map((c) => { const ids = categoryTree(c.id); return { ...c, parentId: c.parentId || '', count: products.filter((p) => ids.has(p.categoryId)).length }; });
-  await cacheSet('api:categories', out, 60);
+r.get('/categories', async (req, res) => {
+  setCdnCacheHeader(req, res, 30, 120);
+  const out = await getOrLoadWithStampedeGuard('api:categories', 60, () => {
+    const products = col('products').filter((p) => p.active);
+    return col('categories').filter((c) => c.active).sort((a, b) => a.order - b.order)
+      .map((c) => { const ids = categoryTree(c.id); return { ...c, parentId: c.parentId || '', count: products.filter((p) => ids.has(p.categoryId)).length }; });
+  });
   res.json(out);
 });
 
 r.get('/products', async (req, res) => {
+  setCdnCacheHeader(req, res, 20, 90);
   const cacheKey = !req.user ? `api:products:${JSON.stringify(req.query)}` : '';
-  if (cacheKey) {
-    const cached = await cacheGet(cacheKey);
-    if (cached) return res.json(cached);
-  }
-  const { category, q, featured, corporate, sort, ids } = req.query;
-  let list = col('products').filter((p) => p.active);
-  if (category) {
-    const cat = col('categories').find((c) => c.slug === category || c.id === category);
-    const ids = cat ? categoryTree(cat.id) : new Set();
-    list = list.filter((p) => ids.has(p.categoryId));
-  }
-  if (ids) {
-    const set = new Set(String(ids).split(','));
-    list = list.filter((p) => set.has(p.id));
-  }
-  if (req.query.blank === '1') list = list.filter((p) => p.blankEnabled && p.blankTiers?.length);
-  if (featured === '1') list = list.filter((p) => p.featured);
-  if (corporate === '1') list = list.filter((p) => p.corporate);
-  if (q) {
-    const terms = String(q).toLowerCase().split(/\s+/).filter(Boolean);
-    list = list.filter((p) => {
-      const hay = [p.name, p.short, p.description, p.sku, col('categories').find((c) => c.id === p.categoryId)?.name].join(' ').toLowerCase();
-      return terms.every((t) => hay.includes(t) || hay.includes(t.replace(/s$/, '')));
-    });
-  }
-  let out = list.map((p) => withMeta(p, req.user));
-  // Budget filter: price of the smallest order you can place (unit price × minimum quantity).
-  const max = Number(req.query.max);
-  if (max > 0) out = out.filter((p) => p.startingAt * (p.minQty || 1) <= max);
-  if (sort === 'price-asc') out.sort((a, b) => a.lowestUnit - b.lowestUnit);
-  if (sort === 'price-desc') out.sort((a, b) => b.lowestUnit - a.lowestUnit);
-  if (sort === 'popular') out.sort((a, b) => b.reviews - a.reviews || Number(b.featured) - Number(a.featured));
-  if (sort === 'new') out.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
-  if (cacheKey) await cacheSet(cacheKey, out, 60);
-  res.json(out);
+  const buildProducts = () => {
+    const { category, q, featured, corporate, sort, ids } = req.query;
+    let list = col('products').filter((p) => p.active);
+    if (category) {
+      const cat = col('categories').find((c) => c.slug === category || c.id === category);
+      const idSet = cat ? categoryTree(cat.id) : new Set();
+      list = list.filter((p) => idSet.has(p.categoryId));
+    }
+    if (ids) {
+      const set = new Set(String(ids).split(','));
+      list = list.filter((p) => set.has(p.id));
+    }
+    if (req.query.blank === '1') list = list.filter((p) => p.blankEnabled && p.blankTiers?.length);
+    if (featured === '1') list = list.filter((p) => p.featured);
+    if (corporate === '1') list = list.filter((p) => p.corporate);
+    if (q) {
+      const terms = String(q).toLowerCase().split(/\s+/).filter(Boolean);
+      list = list.filter((p) => {
+        const hay = [p.name, p.short, p.description, p.sku, col('categories').find((c) => c.id === p.categoryId)?.name].join(' ').toLowerCase();
+        return terms.every((t) => hay.includes(t) || hay.includes(t.replace(/s$/, '')));
+      });
+    }
+    let out = list.map((p) => withMeta(p, req.user));
+    const max = Number(req.query.max);
+    if (max > 0) out = out.filter((p) => p.startingAt * (p.minQty || 1) <= max);
+    if (sort === 'price-asc') out.sort((a, b) => a.lowestUnit - b.lowestUnit);
+    if (sort === 'price-desc') out.sort((a, b) => b.lowestUnit - a.lowestUnit);
+    if (sort === 'popular') out.sort((a, b) => b.reviews - a.reviews || Number(b.featured) - Number(a.featured));
+    if (sort === 'new') out.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+
+    if (req.query.cursor || req.query.paginated === '1') {
+      return cursorPaginate(out, {
+        cursor: req.query.cursor || '',
+        limit: Number(req.query.limit) || 24,
+        keyFn: (x) => String(x.createdAt || ''),
+      });
+    }
+    return out;
+  };
+
+  const result = cacheKey
+    ? await getOrLoadWithStampedeGuard(cacheKey, 60, buildProducts)
+    : buildProducts();
+  res.json(result);
 });
 
-r.get('/products/:slug', (req, res) => {
-  const p = col('products').find((x) => (x.slug === req.params.slug || x.id === req.params.slug) && x.active);
-  if (!p) return res.status(404).json({ error: 'Product not found' });
-  const pick = (ids) => (ids || []).map((id) => col('products').find((x) => x.id === id && x.active && x.id !== p.id)).filter(Boolean);
-  // Hand-picked related products first, then same category, then featured.
-  const related = pick(p.relatedIds).slice(0, 4);
-  for (const x of col('products')) if (related.length < 4 && x.active && x.categoryId === p.categoryId && x.id !== p.id && !related.includes(x)) related.push(x);
-  const fill = related.length < 4 ? col('products').filter((x) => x.active && x.featured && x.id !== p.id && !related.includes(x)).slice(0, 4 - related.length) : [];
-  const fbt = pick(p.fbtIds).slice(0, 4);
-  const settings = getSettings();
-  const guide = p.sizeGuideId && settings.sizeGuidesEnabled !== false ? col('sizeGuides').find((g) => g.id === p.sizeGuideId) : null;
-  const reviews = col('reviews').filter((x) => x.productId === p.id && x.status === 'approved').slice(0, 30)
-    .map(({ id, name, rating, title, text, verified, createdAt }) => ({ id, name, rating, title, text, verified, createdAt }));
-  res.json({ product: withMeta(p, req.user), related: [...related, ...fill].map((x) => withMeta(x, req.user)), fbt: fbt.map((x) => withMeta(x, req.user)), sizeGuide: guide || null, reviews });
+r.get('/products/:slug', async (req, res) => {
+  setCdnCacheHeader(req, res, 20, 90);
+  const slug = String(req.params.slug || '');
+  const buildProduct = () => {
+    const p = col('products').find((x) => (x.slug === slug || x.id === slug) && x.active);
+    if (!p) return null;
+    const pick = (ids) => (ids || []).map((id) => col('products').find((x) => x.id === id && x.active && x.id !== p.id)).filter(Boolean);
+    const related = pick(p.relatedIds).slice(0, 4);
+    for (const x of col('products')) if (related.length < 4 && x.active && x.categoryId === p.categoryId && x.id !== p.id && !related.includes(x)) related.push(x);
+    const fill = related.length < 4 ? col('products').filter((x) => x.active && x.featured && x.id !== p.id && !related.includes(x)).slice(0, 4 - related.length) : [];
+    const fbt = pick(p.fbtIds).slice(0, 4);
+    const settings = getSettings();
+    const guide = p.sizeGuideId && settings.sizeGuidesEnabled !== false ? col('sizeGuides').find((g) => g.id === p.sizeGuideId) : null;
+    const reviews = col('reviews').filter((x) => x.productId === p.id && x.status === 'approved').slice(0, 30)
+      .map(({ id, name, rating, title, text, verified, createdAt }) => ({ id, name, rating, title, text, verified, createdAt }));
+    return { product: withMeta(p, req.user), related: [...related, ...fill].map((x) => withMeta(x, req.user)), fbt: fbt.map((x) => withMeta(x, req.user)), sizeGuide: guide || null, reviews };
+  };
+
+  const data = !req.user
+    ? await getOrLoadWithStampedeGuard(`api:product:${slug}`, 60, buildProduct)
+    : buildProduct();
+  if (!data) return res.status(404).json({ error: 'Product not found' });
+  res.json(data);
 });
 
 r.post('/products/:id/reviews', requireUser, rateLimit({ windowMs: 60 * 60e3, max: 10 }), (req, res) => {
