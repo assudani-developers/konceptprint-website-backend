@@ -12,9 +12,9 @@ import {
 } from './lib/infra/security.js';
 import { closeRedis, createSmartRateLimiter, getQueueStats, isRedisReady } from './lib/infra/redisClient.js';
 import { compressionMiddleware } from './lib/infra/compress.js';
-import { requestObservabilityMiddleware } from './lib/infra/observability.js';
+import { getLatencySummary, requestObservabilityMiddleware } from './lib/infra/observability.js';
 import { crawlMonitorMiddleware } from './lib/infra/crawlLog.js';
-import { initRealtime } from './lib/infra/realtime.js';
+import { getRealtimeClientCount, initRealtime } from './lib/infra/realtime.js';
 import { runJsonBackup } from './lib/infra/backup.js';
 import authRoutes from './routes/auth.js';
 import catalogRoutes from './routes/catalog.js';
@@ -37,10 +37,22 @@ startOutboxDispatcher(15000);
 
 const app = express();
 const server = http.createServer(app);
-initRealtime(server, { verifyToken: verifyJwt });
-
 let isShuttingDown = false;
 let activeHttpRequests = 0;
+
+function getLoadStatus() {
+  const memRssMb = Math.round(process.memoryUsage().rss / 1048576);
+  const socketCount = getRealtimeClientCount();
+  const reqPerMin = getLatencySummary().reqPerMin || 0;
+  const highLoad =
+    activeHttpRequests >= (Number(process.env.HIGH_LOAD_HTTP) || 35) ||
+    memRssMb >= (Number(process.env.HIGH_LOAD_MEM_MB) || 900) ||
+    socketCount >= (Number(process.env.HIGH_LOAD_SOCKETS) || 150) ||
+    reqPerMin >= (Number(process.env.HIGH_LOAD_RPM) || 500);
+  return { level: highLoad ? 'high' : 'normal', highLoad, activeHttpRequests, memRssMb, socketCount, reqPerMin };
+}
+
+initRealtime(server, { verifyToken: verifyJwt, isHighLoad: () => getLoadStatus().highLoad });
 
 export const errorTracker = createErrorTracker({
   serviceName: 'website-backend',
@@ -58,6 +70,7 @@ app.use((req, res, next) => {
     return res.status(503).json({ error: 'Server is gracefully restarting. Please retry shortly.' });
   }
   activeHttpRequests += 1;
+  res.setHeader('X-Server-Load', getLoadStatus().highLoad ? 'high' : 'normal');
   res.on('finish', () => { activeHttpRequests = Math.max(0, activeHttpRequests - 1); });
   res.on('close', () => { activeHttpRequests = Math.max(0, activeHttpRequests - 1); });
   next();
@@ -96,6 +109,7 @@ app.get('/api/health', async (_req, res) => {
     postgres: pgOk,
     redis: isRedisReady(),
     queue: await getQueueStats(),
+    load: getLoadStatus(),
     uptimeSec: Math.round(process.uptime()),
   });
 });
