@@ -4,6 +4,7 @@ import bcrypt from 'bcryptjs';
 import { col, insert, update, remove, findById, code, getSettings } from '../lib/db.js';
 import { signToken, requireUser, publicUser, revokeRequestToken } from '../lib/auth.js';
 import { sendMail } from '../lib/mailer.js';
+import { renderOtpEmail } from '../lib/emailTemplates.js';
 import { rateLimit } from '../lib/rateLimit.js';
 
 const r = Router();
@@ -91,6 +92,7 @@ r.post('/email-otp/send', otpLimiter, async (req, res) => {
     to: email,
     subject: `Koncept Print verification code: ${otp}`,
     text: `Use code ${otp} to complete your ${actionLabel}.\n\nThis code is valid for 10 minutes. Never share it with anyone.`,
+    html: renderOtpEmail({ purpose, otp, expiresMinutes: 10 }),
   });
 
   res.json({
@@ -260,6 +262,7 @@ r.post('/forgot', limiter, async (req, res) => {
       to: user.email,
       subject: `Koncept Print password reset code: ${otp}`,
       text: `Your password reset code is ${otp}. It expires in 15 minutes.`,
+      html: renderOtpEmail({ purpose: 'forgot', otp, expiresMinutes: 15 }),
     });
     mailSent = !!m.sent;
   }

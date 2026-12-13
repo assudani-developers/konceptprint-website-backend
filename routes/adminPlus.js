@@ -20,7 +20,8 @@ import { nudgeOutboxDispatcher } from '../lib/workers.js';
 import { buildQuote } from '../lib/commerce.js';
 import { round2 } from '../lib/pricing.js';
 import { notifyCustomer } from '../lib/notify.js';
-import { sendMail } from '../lib/mailer.js';
+import { sendMail, getSmtpConfig } from '../lib/mailer.js';
+import { renderOtpEmail } from '../lib/emailTemplates.js';
 import { ORDER_STATUSES, createOrder, restoreStock } from './orders.js';
 import { reconcileOrder } from './payments.js';
 
@@ -346,6 +347,21 @@ r.post('/outbox/retry', managerOnly, async (_req, res) => {
   const requeued = await retryFailedOutbox();
   await nudgeOutboxDispatcher().catch(() => {});
   res.json({ ok: true, requeued, outbox: await getOutboxStats() });
+});
+
+r.post('/smtp/test', managerOnly, async (req, res) => {
+  const to = str(req.body?.to || req.admin.email || getSettings().email, 160).toLowerCase();
+  if (!/^\S+@\S+\.\S+$/.test(to)) return res.status(400).json({ error: 'Enter a valid recipient email address.' });
+  const cfg = getSmtpConfig();
+  if (!cfg.configured) return res.status(400).json({ error: 'Configure SMTP Host, User, and Password first (or set them in server .env).' });
+  const result = await sendMail({
+    to,
+    subject: 'Koncept Print SMTP & OTP Template Test',
+    text: 'Test verification code: 482910. Your SMTP settings are working cleanly.',
+    html: renderOtpEmail({ purpose: 'login', otp: '482910', expiresMinutes: 10 }),
+  });
+  if (!result.sent) return res.status(502).json({ error: result.error || 'SMTP delivery failed.' });
+  res.json({ ok: true, to });
 });
 
 // ---------- Orders: manual (draft) orders & bulk actions ----------
