@@ -1,0 +1,60 @@
+name: Koncept Website Backend CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: koncept_print
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci_pg_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check for tracked secret files
+        run: |
+          if git ls-files | grep -E '(^|/)(\.env(\..*)?|.*\.pem|.*\.key)$'; then
+            echo "Secret file tracked in git!"
+            exit 1
+          fi
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run unit, security & stress tests
+        env:
+          NODE_ENV: test
+          DATABASE_URL: postgresql://postgres:ci_pg_password@localhost:5432/koncept_print
+          REDIS_URL: redis://127.0.0.1:6379
+          JWT_SECRET: ci-test-jwt-secret
+        run: npm test

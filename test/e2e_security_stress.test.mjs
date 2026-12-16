@@ -44,10 +44,13 @@ test('Koncept Website Backend E2E, RBAC, Concurrency, Security & Stress Suite', 
   const { loadDb, resetWithSeed, close } = await import('../lib/db.js');
   const { buildSeed } = await import('../data/seed.js');
   const { closeRedis } = await import('../lib/infra/redisClient.js');
-  await loadDb();
-  await resetWithSeed(buildSeed());
-  await close();
-  await closeRedis();
+  try {
+    await loadDb();
+    await resetWithSeed(buildSeed());
+  } finally {
+    await close().catch(() => {});
+    await closeRedis().catch(() => {});
+  }
 
   const webProc = spawn(process.execPath, ['server.js'], {
     cwd: WEBSITE_BACKEND_DIR,
