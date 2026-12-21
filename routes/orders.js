@@ -161,23 +161,25 @@ export async function createOrderAtomic(body, user, { by = 'customer', allowAnyM
         outboxEvents.push({ eventType: 'wa_order_confirm', payload: { orderId, mode: 'confirm' } });
         outboxEvents.push({ eventType: 'meta_capi', payload: { orderId, eventName: 'Purchase', eventId: `kp_purchase_${orderId}`, clientIp, userAgent } });
       }
-      outboxEvents.push({
-        eventType: 'mail',
-        payload: {
-          to: addr.email,
-          subject: `Order ${orderNumber} received — ${settings.storeName || 'Koncept Print'}`,
-          text: `Hi ${addr.name},\n\nThanks for your order!\n\n${list}\n\nTotal: ₹${q.totals.total}\n${payLine}\n\nWe'll share a design proof before printing.\nTrack it here: ${orderLink(orderDoc)}`,
-        },
-      });
-      if (settings.email) {
+      if (!['phonepe', 'razorpay'].includes(method)) {
         outboxEvents.push({
           eventType: 'mail',
           payload: {
-            to: settings.email,
-            subject: `New order ${orderNumber} — ₹${q.totals.total} (${method.toUpperCase()})`,
-            text: `${addr.name} (${addr.phone}, ${addr.city})\n${list}`,
+            to: addr.email,
+            subject: `Order ${orderNumber} received — ${settings.storeName || 'Koncept Print'}`,
+            text: `Hi ${addr.name},\n\nThanks for your order!\n\n${list}\n\nTotal: ₹${q.totals.total}\n${payLine}\n\nWe'll share a design proof before printing.\nTrack it here: ${orderLink(orderDoc)}`,
           },
         });
+        if (settings.email) {
+          outboxEvents.push({
+            eventType: 'mail',
+            payload: {
+              to: settings.email,
+              subject: `New order ${orderNumber} — ₹${q.totals.total} (${method.toUpperCase()})`,
+              text: `${addr.name} (${addr.phone}, ${addr.city})\n${list}`,
+            },
+          });
+        }
       }
 
       try {

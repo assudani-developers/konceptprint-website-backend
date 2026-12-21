@@ -18,6 +18,7 @@ import { settlePendingRefunds } from '../lib/refunds.js';
 import { optionalUser } from '../lib/auth.js';
 import { rateLimit } from '../lib/rateLimit.js';
 import { canAccessOrder, publicOrder, restoreStock } from './orders.js';
+import { orderLink } from '../lib/orderAccess.js';
 import { round2 } from '../lib/pricing.js';
 import { currentRequestId } from '../lib/infra/observability.js';
 import { nudgeOutboxDispatcher } from '../lib/workers.js';
@@ -56,10 +57,36 @@ async function enqueueFulfilmentOnPaid(before, after) {
   if (!after || before?.paymentStatus === 'paid' || after.paymentStatus !== 'paid') return;
   const correlationId = currentRequestId() || '';
   const eventId = after.metaEventId || `kp_purchase_${after.id}`;
+  const st = getSettings();
+  const list = (after.items || []).map((l) => `• ${l.name}${l.mode === 'blank' ? ' (blank)' : ''} × ${l.qty} — ₹${l.total}`).join('\n');
   await withTransaction(async (client) => {
     await writeOutboxEvent(client, { eventType: 'shiprocket_create', aggregateId: after.id, payload: { orderId: after.id }, correlationId });
     await writeOutboxEvent(client, { eventType: 'meta_capi', aggregateId: after.id, payload: { orderId: after.id, eventName: 'Purchase', eventId }, correlationId });
     await writeOutboxEvent(client, { eventType: 'wa_order_confirm', aggregateId: after.id, payload: { orderId: after.id, mode: 'confirm' }, correlationId });
+    if (['phonepe', 'razorpay'].includes(after.paymentMethod) && after.address?.email) {
+      await writeOutboxEvent(client, {
+        eventType: 'mail',
+        aggregateId: after.id,
+        payload: {
+          to: after.address.email,
+          subject: `Order ${after.number} confirmed — ${st.storeName || 'Koncept Print'}`,
+          text: `Hi ${after.address.name || 'Customer'},\n\nPayment received and your order is confirmed!\n\n${list}\n\nTotal paid: ₹${after.total}\n\nTrack it here: ${orderLink(after)}`,
+        },
+        correlationId,
+      });
+      if (st.email) {
+        await writeOutboxEvent(client, {
+          eventType: 'mail',
+          aggregateId: after.id,
+          payload: {
+            to: st.email,
+            subject: `New paid order ${after.number} — ₹${after.total} (${String(after.paymentMethod || '').toUpperCase()})`,
+            text: `${after.address.name || ''} (${after.address.phone || ''}, ${after.address.city || ''})\n${list}`,
+          },
+          correlationId,
+        });
+      }
+    }
   }).catch(() => {});
   nudgeOutboxDispatcher().catch(() => {});
 }
