@@ -8,7 +8,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const PORT = 5076;
+const PORT = 5077;
 const BASE = `http://127.0.0.1:${PORT}`;
 if (process.env.TEST_DATABASE_URL) process.env.DATABASE_URL = process.env.TEST_DATABASE_URL;
 const DB_URL = process.env.DATABASE_URL || 'postgresql://localhost:5432/';

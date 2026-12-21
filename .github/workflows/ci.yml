@@ -38,7 +38,7 @@ jobs:
 
       - name: Check for tracked secret files
         run: |
-          if git ls-files | grep -E '(^|/)(\.env(\..*)?|.*\.pem|.*\.key)$'; then
+          if git ls-files | grep -vE '(^|/)\.env\.example$' | grep -E '(^|/)(\.env(\..*)?|.*\.pem|.*\.key)$'; then
             echo "Secret file tracked in git!"
             exit 1
           fi
