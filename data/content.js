@@ -200,7 +200,7 @@ This policy explains how {{legalName}} ("we", "us") collects, uses and protects 
 ## Data we collect
 - **Account and contact details:** name, email address, phone number, company name and GSTIN.
 - **Order details:** delivery and billing addresses, the products you order, and the artwork, logos, text and voice notes you send us for printing.
-- **Payment details:** payments are handled through verified payment gateways (Razorpay, PhonePe) or bank/UPI. We receive only the transaction reference and status—never your card number, UPI PIN or banking credentials.
+- **Payment details:** payments are handled through verified payment gateways (PhonePe) or bank/UPI. We receive only the transaction reference and status—never your card number, UPI PIN or banking credentials.
 - **Device & guest sync data:** anonymous browser device identifier used strictly to retain your wishlist, cart and checkout drafts across visits until you sign in.
 - **Messages:** what you write to us through forms, email, phone or WhatsApp.
 
@@ -413,7 +413,7 @@ This disclosure explains how {{legalName}} protects user data across our storefr
 ## Encryption & security in transit
 - All storefront, checkout and account traffic is encrypted via HTTPS/TLS.
 - Account passwords are stored using salted bcrypt hashes and never transmitted back to browsers.
-- Webhook signatures (Razorpay, Shiprocket, Meta) are cryptographically verified before processing.
+- Webhook signatures (PhonePe, Shiprocket, Meta) are cryptographically verified before processing.
 
 ## Permissions & uploads
 - Artwork, audio notes and custom logo files are uploaded only when explicitly chosen by you during customization or inquiry.

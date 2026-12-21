@@ -1,4 +1,5 @@
 import fs from 'fs';
+import { checkPincodeServiceability, shiprocketConfigured } from '../lib/shiprocket.js';
 import path from 'path';
 import sharp from 'sharp';
 import { Router } from 'express';
@@ -459,7 +460,7 @@ const PIN_STATES = [
   [/^75|^76|^77/, 'Odisha'], [/^78/, 'Assam'], [/^8[0-5]/, 'Bihar'],
 ];
 
-r.get('/shipping/estimate', rateLimit({ tier: 'quote', windowMs: 60e3, max: 120 }), (req, res) => {
+r.get('/shipping/estimate', rateLimit({ tier: 'quote', windowMs: 60e3, max: 120 }), async (req, res) => {
   const pin = String(req.query.pincode || '').replace(/\D/g, '');
   if (!/^[1-9]\d{5}$/.test(pin)) return res.status(400).json({ error: 'Enter a valid 6-digit Indian PIN code.' });
   const s = getSettings();
@@ -473,10 +474,15 @@ r.get('/shipping/estimate', rateLimit({ tier: 'quote', windowMs: 60e3, max: 120 
   const freeShipping = subtotal >= (zone.freeAbove || 999);
   const fee = freeShipping ? 0 : (zone.fee ?? 79);
   const nums = String(zone.days || '3-6').match(/\d+/g)?.map(Number) || [3, 6];
+  // Real courier answer when Shiprocket is connected; the zone table answers if it is slow or down.
+  const live = shiprocketConfigured() ? await Promise.race([checkPincodeServiceability({ pincode: pin }), new Promise((ok) => { setTimeout(() => ok(null), 4000).unref(); })]).catch(() => null) : null;
+  const courierDays = live?.live && live.etd ? Math.ceil((new Date(live.etd).getTime() - Date.now()) / 864e5) : NaN;
+  if (courierDays > 0 && courierDays < 30) { nums[0] = courierDays; nums[1] = courierDays + 2; }
   const addDaysFmt = (d) => new Date(Date.now() + (d + 2) * 864e5).toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short' });
   res.json({
     pincode: pin,
     state,
+    serviceable: live?.live ? live.serviceable : true,
     zoneName: zone.name || state,
     deliveryWindow: zone.days || '4–7 days',
     estimatedFrom: addDaysFmt(nums[0] || 3),

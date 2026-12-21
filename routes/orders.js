@@ -11,13 +11,15 @@ import { consumeCheckoutVerification, findLogin, mergeDeviceIntoUser } from './a
 import { buildQuote, financialYear } from '../lib/commerce.js';
 import { adjustStock } from '../lib/stock.js';
 import { sendMail } from '../lib/mailer.js';
+import { mayViewOrder, orderLink, ownsOrder } from '../lib/orderAccess.js';
 import { rateLimit } from '../lib/rateLimit.js';
 import { round2 } from '../lib/pricing.js';
 import { ORDER_STATUSES, assertOrderTransition } from '../lib/orderStateMachine.js';
 import { assessCodEligibility, recordCodVelocity } from '../lib/codShield.js';
 import { emitRealtime } from '../lib/infra/realtime.js';
 import { currentRequestId } from '../lib/infra/observability.js';
-import { acquireLock } from '../lib/infra/redisClient.js';
+import { withLock } from '../lib/infra/redisClient.js';
+import { cancelShipmentLater } from '../lib/shipments.js';
 import { nudgeOutboxDispatcher } from '../lib/workers.js';
 
 export { ORDER_STATUSES };
@@ -30,6 +32,15 @@ const cleanAddress = (address = {}) => ({
   name: s(address.name), phone: s(address.phone), email: s(address.email).toLowerCase(),
   line1: s(address.line1), line2: s(address.line2), city: s(address.city), state: s(address.state), pincode: s(address.pincode),
 });
+
+// Six random digits repeat sooner than expected, and a repeated number was silently not saved.
+function nextOrderNumber() {
+  for (let i = 0; i < 50; i += 1) {
+    const n = code('KP');
+    if (!col('orders').some((o) => o.number === n)) return n;
+  }
+  return `KP-${Date.now().toString().slice(-9)}`;
+}
 
 function nextInvoiceNo() {
   const st = getSettings();
@@ -87,25 +98,22 @@ export async function createOrderAtomic(body, user, { by = 'customer', allowAnyM
   const key = s(idempotencyKey || body.idempotencyKey).slice(0, 128);
   const couponLockName = q.coupon?.code ? `coupon:${q.coupon.code}` : null;
 
-  const execCreate = async () => {
-    let releaseCoupon = null;
-    if (couponLockName) {
-      releaseCoupon = await acquireLock(couponLockName, 8000);
+  // Orders using the same coupon go one at a time, so a usage limit cannot be passed by ordering twice at once.
+  const execCreate = () => (couponLockName
+    ? withLock(couponLockName, async () => {
       const recheck = validateOrderInput(body, user, allowAnyMethod);
-      if (recheck.error) {
-        if (releaseCoupon) await releaseCoupon().catch(() => {});
-        return { statusCode: 400, body: { error: recheck.error } };
-      }
-    }
+      return recheck.error ? { statusCode: 400, body: { error: recheck.error } } : placeOrder();
+    }, { ttlMs: 20000 })
+    : placeOrder());
 
-    try {
+  const placeOrder = async () => {
       const settings = getSettings();
       const isOrg = ['business', 'reseller'].includes(user?.accountType);
       const advance = method === 'cod' && q.payment.cod.advancePct ? Math.round((q.totals.total * q.payment.cod.advancePct) / 100) : 0;
       const now = new Date().toISOString();
 
       const orderId = uid();
-      const orderNumber = code('KP');
+      const orderNumber = nextOrderNumber();
       const correlationId = currentRequestId() || '';
 
       const orderDoc = {
@@ -157,7 +165,7 @@ export async function createOrderAtomic(body, user, { by = 'customer', allowAnyM
         payload: {
           to: addr.email,
           subject: `Order ${orderNumber} received — ${settings.storeName || 'Koncept Print'}`,
-          text: `Hi ${addr.name},\n\nThanks for your order!\n\n${list}\n\nTotal: ₹${q.totals.total}\n${payLine}\n\nWe'll share a design proof before printing.\nTrack it here: ${process.env.STORE_URL || ''}/order/${orderId}`,
+          text: `Hi ${addr.name},\n\nThanks for your order!\n\n${list}\n\nTotal: ₹${q.totals.total}\n${payLine}\n\nWe'll share a design proof before printing.\nTrack it here: ${orderLink(orderDoc)}`,
         },
       });
       if (settings.email) {
@@ -211,9 +219,6 @@ export async function createOrderAtomic(body, user, { by = 'customer', allowAnyM
       emitRealtime('admins', 'stock:changed', { orderId: order.id });
 
       return { statusCode: 200, body: { order: findById('orders', order.id) } };
-    } finally {
-      if (releaseCoupon) await releaseCoupon().catch(() => {});
-    }
   };
 
   if (key) {
@@ -242,7 +247,7 @@ export function createOrder(body, user, opts = {}) {
   const advance = method === 'cod' && q.payment.cod.advancePct ? Math.round((q.totals.total * q.payment.cod.advancePct) / 100) : 0;
   const now = new Date().toISOString();
   const order = insert('orders', {
-    number: code('KP'), invoiceNo: nextInvoiceNo(), viewToken: crypto.randomBytes(16).toString('hex'), idempotencyKey: key || undefined,
+    number: nextOrderNumber(), invoiceNo: nextInvoiceNo(), viewToken: crypto.randomBytes(16).toString('hex'), idempotencyKey: key || undefined,
     cartId: s(body.cartId).slice(0, 64) || undefined, userId: user?.id || null,
     customerType: user?.accountType || 'guest', company: isOrg ? user.company || s(body.company) : s(body.company),
     gstin: (isOrg && user.gstin ? user.gstin : s(body.gstin)).toUpperCase(),
@@ -400,31 +405,34 @@ r.post('/', optionalUser, rateLimit({ tier: 'order', windowMs: 10 * 60e3, max: 4
 });
 
 r.get('/mine', requireUser, (req, res) => {
-  const userEmail = String(req.user.email || '').toLowerCase();
   const mine = col('orders')
-    .filter((o) => o.userId === req.user.id || (o.address?.email && String(o.address.email).toLowerCase() === userEmail))
+    .filter((o) => ownsOrder(o, req.user))
     .sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0));
-  res.json(mine);
+  res.json(mine.map(publicOrder));
 });
 
 r.get('/track', rateLimit({ tier: 'track', windowMs: 10 * 60e3, max: 60 }), (req, res) => {
   const number = s(req.query.number).toUpperCase();
   const contact = s(req.query.contact).toLowerCase().replace(/\s/g, '');
   const o = col('orders').find((x) => x.number === number);
-  const ok = o && (o.address.email === contact || o.address.phone.replace(/\D/g, '').endsWith(contact.replace(/\D/g, '').slice(-10)));
-  if (!ok || (contact.replace(/\D/g, '').length < 10 && !contact.includes('@'))) return res.status(404).json({ error: 'No order found with those details.' });
-  const { internalNote, idempotencyKey, ...pub } = o;
+  // Compare the full email or all 10 phone digits; an empty or partial value must never match.
+  const digits = contact.replace(/\D/g, '').slice(-10);
+  const byEmail = contact.includes('@') && String(o?.address?.email || '').toLowerCase() === contact;
+  const byPhone = !contact.includes('@') && digits.length === 10 && String(o?.address?.phone || '').replace(/\D/g, '').slice(-10) === digits;
+  if (!byEmail && !byPhone) return res.status(404).json({ error: 'No order found with those details.' });
+  const pub = publicOrder(o);
   res.json({ order: pub });
 });
 
-function canAccessOrder(req, o) {
-  const key = s(req.query.k || req.headers['x-order-key']);
-  const t = readTokenFromReq(req);
-  const isAdmin = t?.role === 'admin' && !!findById('admins', t.sub);
-  const isOwner = req.user && (o.userId === req.user.id || (o.address?.email && o.address.email === req.user.email));
-  const hasKey = o.viewToken && key && key === o.viewToken;
-  return !o.viewToken || isAdmin || isOwner || hasKey;
+export function canAccessOrder(req, o) {
+  return mayViewOrder(o, { key: s(req.query.k || req.headers['x-order-key']), user: req.user, token: readTokenFromReq(req) });
 }
+
+// Staff notes and courier costs stay in the admin panel.
+export const publicOrder = ({ internalNote, idempotencyKey, ndrAnswer, courierFreight, courierId, tags, returnShipment: ret, ...pub }) => ({
+  ...pub,
+  ...(ret ? { returnShipment: { status: ret.status, courier: ret.courier || '', awb: ret.awb || '', trackingUrl: ret.trackingUrl || '', arrivedAt: ret.arrivedAt || null } } : {}),
+});
 
 r.get('/:id/invoice.pdf', optionalUser, async (req, res, next) => {
   try {
@@ -448,24 +456,22 @@ r.get('/:id', optionalUser, (req, res) => {
   if (!canAccessOrder(req, o)) {
     return res.status(403).json({ error: 'Order access key or login required.' });
   }
-  const { internalNote, idempotencyKey, ...pub } = o;
+  const pub = publicOrder(o);
   res.json({ order: pub });
 });
 
 r.post('/:id/cancel', requireUser, (req, res) => {
   const o = findById('orders', req.params.id);
-  const ownerEmail = String(req.user.email || '').toLowerCase();
-  const canCancel = o && (o.userId === req.user.id || (o.address?.email && String(o.address.email).toLowerCase() === ownerEmail));
+  const canCancel = o && ownsOrder(o, req.user);
   if (!canCancel) return res.status(404).json({ error: 'Order not found' });
   if (!['placed', 'confirmed'].includes(o.status)) return res.status(400).json({ error: 'This order is already in production and can’t be cancelled online. Please call us.' });
   try { assertOrderTransition(o.status, 'cancelled'); } catch (e) { return res.status(e.status || 409).json({ error: e.message }); }
   restoreStock(o);
   const note = o.amountPaid > 0 ? `Cancelled by customer · refund of ₹${round2(o.amountPaid - (o.amountRefunded || 0))} due` : 'Cancelled by customer';
   const out = update('orders', o.id, { status: 'cancelled', refundDue: o.amountPaid > 0, timeline: [...o.timeline, { status: 'cancelled', at: new Date().toISOString(), note }] });
-  emitRealtime(`order:${o.id}`, 'order:updated', { id: o.id, status: 'cancelled', timeline: out.timeline });
-  emitRealtime('admins', 'order:updated', { id: o.id, status: 'cancelled' });
+  cancelShipmentLater(out);
   sendMail({ to: getSettings().email, subject: `Order ${o.number} cancelled by customer`, text: note });
-  res.json({ order: out });
+  res.json({ order: publicOrder(out) });
 });
 
 export function restoreStock(o) {

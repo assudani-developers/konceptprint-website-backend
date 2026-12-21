@@ -4,12 +4,15 @@ import path from 'path';
 import bcrypt from 'bcryptjs';
 import { col, cursorPaginate, findById, insert, update, remove, getSettings, setSettings, slugify, getPool } from '../lib/db.js';
 import { requireAdmin, signToken, publicUser, revokeRequestToken } from '../lib/auth.js';
-import { getPermissionsForRole, requirePermission } from '../lib/infra/rbac.js';
+import { getPermissionsForRole, normalizeRole, requirePermission } from '../lib/infra/rbac.js';
 import { adjustStock } from '../lib/stock.js';
 import { rateLimit } from '../lib/rateLimit.js';
 import { notifyCustomer } from '../lib/notify.js';
 import plus from './adminPlus.js';
 import content from './adminContent.js';
+import shipping from './adminShipping.js';
+import { cancelShipmentLater } from '../lib/shipments.js';
+import { resetShiprocketSession } from '../lib/shiprocket.js';
 import { upload, UPLOAD_DIR } from './uploads.js';
 import { convertFileToWebp, isRasterImageExt, saveBufferAsWebp } from '../lib/imageWebp.js';
 import { cloudinaryConfigured, listCloudinaryResources, uploadBufferToCloudinary, uploadFileToCloudinary } from '../lib/cloudinary.js';
@@ -24,13 +27,17 @@ import { assertOrderTransition } from '../lib/orderStateMachine.js';
 const r = Router();
 const str = (v, n = 500) => String(v ?? '').trim().slice(0, n);
 
+// Passwords that ship with the project or top every guessing list. The panel shows a warning until it is changed.
+const WEAK = new Set(['admin@123', 'admin123', 'password', 'password1', 'passw0rd', '12345678', '123456789', '1234567890', 'qwerty123', 'admin@1234', 'koncept123', 'koncept@123', 'welcome1']);
+export const isWeakPassword = (pw) => String(pw || '').length < 8 || WEAK.has(String(pw).toLowerCase());
+
 r.post('/login', rateLimit({ tier: 'auth-admin', windowMs: 15 * 60e3, max: 20, banAfterHits: 45, banSeconds: 900 }), async (req, res, next) => {
   try {
     const email = str(req.body.email).toLowerCase();
     const a = col('admins').find((x) => x.email === email);
     if (!a || !bcrypt.compareSync(req.body.password || '', a.passwordHash)) return res.status(401).json({ error: 'Incorrect email or password.' });
     if (a.active === false) return res.status(403).json({ error: 'This staff account is disabled.' });
-    update('admins', a.id, { lastLoginAt: new Date().toISOString() });
+    update('admins', a.id, { lastLoginAt: new Date().toISOString(), weakPassword: isWeakPassword(req.body.password) });
     const permissions = await getPermissionsForRole(getPool(), a.role || 'owner');
     res.json({ token: signToken({ sub: a.id, role: 'admin', staffRole: a.role || 'owner' }, '7d'), admin: { ...publicUser(a), permissions } });
   } catch (err) {
@@ -45,6 +52,26 @@ r.post('/logout', requireAdmin, async (req, res) => {
 
 r.use(requireAdmin);
 
+// The menu already hides pages by role; this enforces the same split on the server for every change.
+const ALL_STAFF = ['sales', 'production', 'dispatch'];
+const WRITE_ROLES = [
+  [/^\/me\/password$/, [...ALL_STAFF, 'viewer']],
+  [/^\/(orders|shipping)(\/|$)/, ALL_STAFF],
+  [/^\/quotes(\/|$)/, ['sales', 'production']],
+  [/^\/(carts|wa|campaigns|leads|activities|customers|resellers)(\/|$)/, ['sales']],
+  [/^\/products(\/|$)/, ['sales', 'production']],
+  [/^\/categories(\/|$)/, ['production']],
+  [/^\/inventory(\/|$)/, ['production', 'dispatch']],
+  [/^\/(upload|import-image)$/, ALL_STAFF],
+];
+r.use((req, res, next) => {
+  if (req.method === 'GET') return next();
+  const role = normalizeRole(req.admin.role);
+  if (['owner', 'manager'].includes(role)) return next();
+  if (WRITE_ROLES.find(([path]) => path.test(req.path))?.[1].includes(role)) return next();
+  return res.status(403).json({ error: 'Your staff role cannot do this. Ask the store owner.' });
+});
+
 // Audit log: every successful change made from the admin panel.
 r.use((req, res, next) => {
   if (req.method === 'GET' || req.path === '/upload') return next();
@@ -56,7 +83,7 @@ r.use((req, res, next) => {
 });
 const auditSummary = (req) => {
   const b = req.body || {};
-  const keys = Object.keys(b).filter((k) => !/password|hash/i.test(k)).slice(0, 6);
+  const keys = Object.keys(b).filter((k) => !/password|hash|secret|token|smtpPass|apiKey/i.test(k)).slice(0, 6);
   return keys.map((k) => `${k}: ${typeof b[k] === 'object' ? JSON.stringify(b[k]).slice(0, 40) : String(b[k]).slice(0, 40)}`).join(', ');
 };
 // Owners and managers only (settings, staff, refunds, exports, deletes).
@@ -77,8 +104,9 @@ r.put('/me/password', (req, res) => {
   const { current, next } = req.body;
   if (!bcrypt.compareSync(current || '', req.admin.passwordHash)) return res.status(400).json({ error: 'Current password is wrong.' });
   if (!next || next.length < 8) return res.status(400).json({ error: 'New password must be at least 8 characters.' });
-  update('admins', req.admin.id, { passwordHash: bcrypt.hashSync(next, 10) });
-  res.json({ ok: true });
+  const a = update('admins', req.admin.id, { passwordHash: bcrypt.hashSync(next, 10), weakPassword: isWeakPassword(next) });
+  // Other devices are logged out by the new password; this one gets a fresh login.
+  res.json({ ok: true, token: signToken({ sub: a.id, role: 'admin', staffRole: a.role || 'owner' }, '7d') });
 });
 
 const logActivity = (entityType, entityId, type, text, by = 'system', extra = {}) =>
@@ -118,6 +146,9 @@ r.get('/stats', (_req, res) => {
     abandonedCarts: col('carts').filter((c) => !c.orderId && c.items?.length && Date.now() - new Date(c.updatedAt || c.createdAt).getTime() > (Number(getSettings().abandonedAfterMinutes) || 60) * 60e3).length,
     unpaidDue: Math.round(live.reduce((a, o) => a + (o.amountDue || 0), 0)),
     refundsDue: orders.filter((o) => o.refundDue).length,
+    toShip: orders.filter((o) => ['confirmed', 'designing', 'printing'].includes(o.status)).length,
+    returnsOpen: orders.filter((o) => ['return_requested', 'rto_initiated'].includes(o.status)).length,
+    ndr: orders.filter((o) => o.ndr && o.status === 'shipped').length,
     products: col('products').length,
     byStatus, days, topProducts, lowStock, dueTasks,
     recentOrders: orders.slice(0, 6),
@@ -265,6 +296,7 @@ r.delete('/categories/:id', (req, res) => {
 });
 
 // ---------- Orders ----------
+const refundOwed = (o) => (Number(o.amountPaid) || 0) - (Number(o.amountRefunded) || 0) > 0.5;
 r.get('/orders', (req, res) => {
   const { status, type, q, pay, method, from, to, mode } = req.query;
   let list = col('orders');
@@ -301,11 +333,12 @@ r.patch('/orders/:id', (req, res) => {
     }
     patch.status = req.body.status;
     patch.timeline = [...(o.timeline || []), { status: req.body.status, at: new Date().toISOString(), note: str(req.body.note) }];
-    if (req.body.status === 'cancelled') restoreStock(o);
+    if (req.body.status === 'cancelled') { restoreStock(o); if (refundOwed(o)) patch.refundDue = true; }
   }
   for (const k of ['trackingId', 'courier', 'internalNote', 'proofUrl', 'trackingUrl']) if (k in req.body) patch[k] = str(req.body[k], 2000);
   if (Array.isArray(req.body.tags)) patch.tags = req.body.tags.map((t) => str(t, 30)).filter(Boolean);
   const out = update('orders', o.id, patch);
+  if (patch.status === 'cancelled') cancelShipmentLater(out);
   if (patch.status === 'confirmed' && !out.shiprocketOrderId) enqueueJob('shiprocket_create', { orderId: out.id });
   if (patch.status || (patch.proofUrl && patch.proofUrl !== o.proofUrl)) notifyCustomer(out, patch.proofUrl && !patch.status ? 'proof' : patch.status);
   res.json(out);
@@ -508,18 +541,31 @@ r.put('/coupons/:id', (req, res) => {
 r.delete('/coupons/:id', managerOnly, (req, res) => res.json({ ok: remove('coupons', req.params.id) }));
 
 // ---------- Settings ----------
+// Keys and passwords never leave the server: the panel only learns whether each one is saved.
+export const SECRET_SETTINGS = ['metaCapiToken', 'phonepeClientSecret', 'phonepeWebhookPassword', 'razorpayKeySecret', 'razorpayWebhookSecret', 'shiprocketPassword', 'shiprocketWebhookSecret', 'cloudinaryApiSecret', 'smtpPass'];
+const safeSettings = (s) => {
+  const out = { ...s, secretsSaved: Object.fromEntries(SECRET_SETTINGS.map((k) => [k, Boolean(s[k])])) };
+  for (const k of SECRET_SETTINGS) delete out[k];
+  return out;
+};
 r.get('/settings', (_req, res) => {
   const s = getSettings();
   const seoContent = getSeoContent(s);
-  res.json({ ...s, seoGuides: seoContent.guides, seoSolutions: seoContent.solutions });
+  res.json({ ...safeSettings(s), seoGuides: seoContent.guides, seoSolutions: seoContent.solutions });
 });
 r.put('/settings', managerOnly, async (req, res) => {
-  const text = ['logo', 'logoAlt', 'favicon', 'storeName', 'tagline', 'phone', 'whatsapp', 'email', 'address', 'announcement', 'announcementCode', 'announcementHref', 'announcementBg', 'announcementColor', 'announcementMarquee', 'offerPopupBadge', 'offerPopupTitle', 'offerPopupSubtitle', 'offerPopupCode', 'offerPopupCtaLabel', 'offerPopupCtaHref', 'offerPopupImage', 'offerPopupImageAlt', 'offerPopupExpiresAt', 'instagram', 'facebook', 'linkedin', 'gstin', 'invoicePrefix', 'defaultHsn', 'bankDetails', 'upiId', 'returnPolicy', 'storeState', 'legalName', 'grievanceName', 'grievanceEmail', 'grievancePhone', 'policyUpdated', 'maintenanceMessage', 'youtube', 'twitter', 'pinterest', 'gaId', 'gtmId', 'metaPixelId', 'metaCapiToken', 'razorpayKeyId', 'razorpayKeySecret', 'razorpayWebhookSecret', 'shiprocketEmail', 'shiprocketPassword', 'shiprocketPickup', 'shiprocketPickupPincode', 'shiprocketWebhookSecret', 'cloudinaryCloudName', 'cloudinaryApiKey', 'cloudinaryApiSecret', 'smtpHost', 'smtpUser', 'smtpPass', 'smtpFrom', 'googleVerification', 'bingVerification', 'brandColor', 'accentColor', 'headerCtaLabel', 'headerCtaHref', 'footerAbout', 'copyrightText', 'whatsappButtonText'];
-  const numeric = ['gstRate', 'freeShippingAbove', 'shippingFee', 'businessDiscount', 'resellerDiscount', 'bulkQuoteMin', 'codFee', 'codMaxOrder', 'codAdvancePct', 'prepaidDiscountPct', 'unpaidCancelMinutes', 'abandonedAfterMinutes', 'offerPopupDelayMs', 'announcementSpeedSec', 'smtpPort'];
+  const text = ['logo', 'logoAlt', 'favicon', 'storeName', 'tagline', 'phone', 'whatsapp', 'email', 'address', 'announcement', 'announcementCode', 'announcementHref', 'announcementBg', 'announcementColor', 'announcementMarquee', 'offerPopupBadge', 'offerPopupTitle', 'offerPopupSubtitle', 'offerPopupCode', 'offerPopupCtaLabel', 'offerPopupCtaHref', 'offerPopupImage', 'offerPopupImageAlt', 'offerPopupExpiresAt', 'instagram', 'facebook', 'linkedin', 'gstin', 'invoicePrefix', 'defaultHsn', 'bankDetails', 'upiId', 'returnPolicy', 'storeState', 'legalName', 'grievanceName', 'grievanceEmail', 'grievancePhone', 'policyUpdated', 'maintenanceMessage', 'youtube', 'twitter', 'pinterest', 'gaId', 'gtmId', 'metaPixelId', 'metaCapiToken', 'phonepeClientId', 'phonepeClientSecret', 'phonepeClientVersion', 'phonepeWebhookUser', 'phonepeWebhookPassword', 'razorpayKeyId', 'razorpayKeySecret', 'razorpayWebhookSecret', 'shiprocketEmail', 'shiprocketPassword', 'shiprocketPickup', 'shiprocketPickupPincode', 'shiprocketWebhookSecret', 'cloudinaryCloudName', 'cloudinaryApiKey', 'cloudinaryApiSecret', 'smtpHost', 'smtpUser', 'smtpPass', 'smtpFrom', 'googleVerification', 'bingVerification', 'brandColor', 'accentColor', 'headerCtaLabel', 'headerCtaHref', 'footerAbout', 'copyrightText', 'whatsappButtonText'];
+  const numeric = ['gstRate', 'freeShippingAbove', 'shippingFee', 'businessDiscount', 'resellerDiscount', 'bulkQuoteMin', 'codFee', 'codMaxOrder', 'codAdvancePct', 'prepaidDiscountPct', 'unpaidCancelMinutes', 'abandonedAfterMinutes', 'offerPopupDelayMs', 'announcementSpeedSec', 'smtpPort', 'shiprocketDefaultWeight', 'shiprocketDefaultLength', 'shiprocketDefaultBreadth', 'shiprocketDefaultHeight'];
   const patch = {};
   for (const k of text) if (k in req.body) patch[k] = str(req.body[k], 500);
+  // An empty secret field means "keep the saved one"; clearSecrets removes one on purpose.
+  for (const k of SECRET_SETTINGS) {
+    if (patch[k] === '') delete patch[k];
+    if (Array.isArray(req.body.clearSecrets) && req.body.clearSecrets.includes(k)) patch[k] = '';
+  }
+  if ('phonepeEnv' in req.body) patch.phonepeEnv = req.body.phonepeEnv === 'UAT' ? 'UAT' : 'PROD';
   for (const k of numeric) if (k in req.body) patch[k] = Number(req.body[k]) || 0;
-  for (const k of ['autoApproveReviews', 'codEnabled', 'payAfterProof', 'notifyCustomers', 'retailEnabled', 'businessEnabled', 'resellerEnabled', 'wholesaleEnabled', 'bulkQuotesEnabled', 'reviewsEnabled', 'couponsEnabled', 'maintenanceMode', 'announcementEnabled', 'offerPopupEnabled', 'whatsappButton', 'blogEnabled', 'wishlistEnabled', 'sizeGuidesEnabled']) if (k in req.body) patch[k] = !!req.body[k];
+  for (const k of ['autoApproveReviews', 'codEnabled', 'payAfterProof', 'notifyCustomers', 'retailEnabled', 'businessEnabled', 'resellerEnabled', 'wholesaleEnabled', 'bulkQuotesEnabled', 'reviewsEnabled', 'couponsEnabled', 'maintenanceMode', 'announcementEnabled', 'offerPopupEnabled', 'whatsappButton', 'blogEnabled', 'wishlistEnabled', 'sizeGuidesEnabled', 'shiprocketAutoCreate', 'razorpayEnabled']) if (k in req.body) patch[k] = !!req.body[k];
   if ('customCss' in req.body) patch.customCss = String(req.body.customCss || '').replace(/<\/?style[^>]*>/gi, '').slice(0, 20000);
   // Menus: header links and footer link columns.
   const link = (x) => ({ label: str(x.label, 60), href: str(x.href, 240), ...(x.newTab ? { newTab: true } : {}) });
@@ -620,9 +666,10 @@ r.put('/settings', managerOnly, async (req, res) => {
     }));
   }
   const saved = setSettings(patch);
+  if (Object.keys(patch).some((k) => k.startsWith('shiprocket'))) await resetShiprocketSession();
   await cacheDelPrefix('api:').catch(() => {});
   const seoContent = getSeoContent(saved);
-  res.json({ ...saved, seoGuides: seoContent.guides, seoSolutions: seoContent.solutions });
+  res.json({ ...safeSettings(saved), seoGuides: seoContent.guides, seoSolutions: seoContent.solutions });
 });
 
 // ---------- Content pages (policies, about) ----------
@@ -805,6 +852,7 @@ r.post('/import-image', async (req, res) => {
   }
 });
 
+r.use(shipping);
 r.use('/wa', createWaRouter());
 r.use(plus);
 r.use(content);

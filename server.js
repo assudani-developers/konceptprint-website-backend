@@ -2,8 +2,8 @@ import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import express from 'express';
-import { loadDb, close, insert, getSnapshot, getPool } from './lib/db.js';
-import { verifyJwt, requireAdmin } from './lib/auth.js';
+import { loadDb, close, insert, findById, getSnapshot, getPool } from './lib/db.js';
+import { identifyToken, requireAdmin } from './lib/auth.js';
 import {
   corsMiddleware,
   createErrorTracker,
@@ -15,6 +15,7 @@ import { compressionMiddleware } from './lib/infra/compress.js';
 import { getLatencySummary, requestObservabilityMiddleware } from './lib/infra/observability.js';
 import { crawlMonitorMiddleware } from './lib/infra/crawlLog.js';
 import { getRealtimeClientCount, initRealtime } from './lib/infra/realtime.js';
+import { syncActiveShipments } from './lib/shipments.js';
 import { runJsonBackup } from './lib/infra/backup.js';
 import authRoutes from './routes/auth.js';
 import catalogRoutes from './routes/catalog.js';
@@ -23,6 +24,8 @@ import quoteRoutes from './routes/quotes.js';
 import showcaseRoutes from './routes/showcases.js';
 import uploadRoutes, { UPLOAD_DIR } from './routes/uploads.js';
 import adminRoutes from './routes/admin.js';
+import { mayViewOrder } from './lib/orderAccess.js';
+import { startLiveUpdates } from './lib/live.js';
 import paymentRoutes, { sweepUnpaid } from './routes/payments.js';
 import shippingRoutes from './routes/shipping.js';
 import { createWaRouter, createWaWebhookRouter } from './routes/wa.js';
@@ -52,7 +55,12 @@ function getLoadStatus() {
   return { level: highLoad ? 'high' : 'normal', highLoad, activeHttpRequests, memRssMb, socketCount, reqPerMin };
 }
 
-initRealtime(server, { verifyToken: verifyJwt, isHighLoad: () => getLoadStatus().highLoad });
+initRealtime(server, {
+  identify: identifyToken,
+  canWatchOrder: (id, { who, key }) => mayViewOrder(findById('orders', id), { key, user: who?.role === 'customer' ? who.row : null, token: who }),
+  isHighLoad: () => getLoadStatus().highLoad,
+});
+startLiveUpdates();
 
 export const errorTracker = createErrorTracker({
   serviceName: 'website-backend',
@@ -147,6 +155,8 @@ server.listen(PORT, () => {
 // Background tasks: payment reconciliation + rolling gzip DB backup
 const sweepTimer = setInterval(() => sweepUnpaid().catch((e) => console.error('Payment sweep failed:', e.message)), 5 * 60e3);
 sweepTimer.unref?.();
+const courierTimer = setInterval(() => syncActiveShipments().catch((e) => console.error('Courier sync failed:', e.message)), 30 * 60e3);
+courierTimer.unref?.();
 const backupTimer = setInterval(() => {
   runJsonBackup({ backupDir: BACKUP_DIR, serviceName: 'website-backend', getSnapshot }).catch((e) => console.error('Backup failed:', e.message));
 }, 6 * 3600e3);
@@ -157,6 +167,7 @@ async function shutdown(sig) {
   isShuttingDown = true;
   console.log(`[website-backend] graceful shutdown started (${sig}), waiting for in-flight requests...`);
   clearInterval(sweepTimer);
+  clearInterval(courierTimer);
   clearInterval(backupTimer);
   stopOutboxDispatcher();
 

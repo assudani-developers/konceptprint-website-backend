@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import { cancelShipmentLater } from '../lib/shipments.js';
 import crypto from 'crypto';
 import { col, findById, insert, update, remove, getRoot, patchRoot, getSettings, upsertRowDirect } from '../lib/db.js';
 import { canTransitionOrderStatus } from '../lib/orderStateMachine.js';
@@ -235,6 +236,7 @@ export function createWaWebhookRouter() {
                     stockRestored: true,
                     timeline: [...(order.timeline || []), { status: 'cancelled', at: ts, note: 'COD cancelled by customer on WhatsApp' }],
                   });
+                  cancelShipmentLater(upd);
                   await upsertRowDirect('orders', upd).catch(() => {});
                   await sendTextMessage(waConfig(), contact.phone, `Your COD order ${order.number} has been cancelled as requested.`);
                 }

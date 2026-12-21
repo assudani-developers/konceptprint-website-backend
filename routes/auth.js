@@ -397,7 +397,8 @@ r.put('/password', requireUser, (req, res) => {
   const nextPw = req.body.next || req.body.password || '';
   if (nextPw.length < 6) return res.status(400).json({ error: 'New password must be at least 6 characters.' });
   const updated = update('users', req.user.id, { passwordHash: bcrypt.hashSync(nextPw, 10) });
-  res.json({ ok: true, user: publicUser(updated) });
+  // Other devices are logged out by the new password; this one gets a fresh login.
+  res.json({ ok: true, user: publicUser(updated), token: signToken({ sub: updated.id, role: 'customer' }) });
 });
 
 // Wishlist

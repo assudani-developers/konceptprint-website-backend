@@ -8,17 +8,19 @@ import bcrypt from 'bcryptjs';
 import { col, findById, insert, update, remove, getSettings, slugify, uid, getPool, getPoolStats, getOutboxStats, retryFailedOutbox, getSnapshot } from '../lib/db.js';
 import { VALID_ROLES, normalizeRole } from '../lib/infra/rbac.js';
 import { runJsonBackup } from '../lib/infra/backup.js';
-import { publicUser } from '../lib/auth.js';
+import { publicUser, signToken } from '../lib/auth.js';
 import { adjustStock } from '../lib/stock.js';
-import { recordPayment, syncOrderPayment } from '../lib/payments.js';
-import { phonepeConfigured, refund as phonepeRefund, newTxnId } from '../lib/phonepe.js';
-import { razorpayConfigured, refundRazorpayPayment } from '../lib/razorpay.js';
-import { calculatePartialRefund } from '../lib/orderStateMachine.js';
+import { persistMoney, recordPayment, refundableNow, syncOrderPayment, withOrderMoney } from '../lib/payments.js';
+import { refundOnline, refundablePayment } from '../lib/refunds.js';
+import { phonepeConfigured, resetPhonepeSession, testPhonepe } from '../lib/phonepe.js';
+import { razorpayConfigured } from '../lib/razorpay.js';
+import { calculatePartialRefund, canTransitionOrderStatus } from '../lib/orderStateMachine.js';
 import { cacheDelPrefix, enqueueJob, getAllCircuitBreakers, getCacheStats, getQueueStats, resetCircuitBreaker } from '../lib/infra/redisClient.js';
 import { getLatencySummary } from '../lib/infra/observability.js';
 import { nudgeOutboxDispatcher } from '../lib/workers.js';
 import { buildQuote } from '../lib/commerce.js';
 import { round2 } from '../lib/pricing.js';
+import { cancelShipmentLater } from '../lib/shipments.js';
 import { notifyCustomer } from '../lib/notify.js';
 import { sendMail, getSmtpConfig } from '../lib/mailer.js';
 import { renderNotificationEmail, renderOtpEmail, renderPromotionalEmail } from '../lib/emailTemplates.js';
@@ -230,44 +232,94 @@ r.post('/import/products', managerOnly, (req, res) => {
   res.json(result);
 });
 
+const bad = (message) => Object.assign(new Error(message), { status: 400 });
+
 // ---------- Payments ledger ----------
 r.get('/payments', (req, res) => {
   let list = col('payments');
-  if (req.query.orderId) list = list.filter((p) => p.orderId === req.query.orderId);
-  res.json({ list: list.slice(0, 500), phonepe: phonepeConfigured() });
+  const { orderId, kind, provider, status, from, to } = req.query;
+  if (orderId) list = list.filter((p) => p.orderId === orderId);
+  if (kind) list = list.filter((p) => p.kind === kind);
+  if (provider) list = list.filter((p) => p.provider === provider);
+  if (status) list = list.filter((p) => p.status === status);
+  if (from) list = list.filter((p) => dayOf(p.createdAt) >= from);
+  if (to) list = list.filter((p) => dayOf(p.createdAt) <= to);
+  const q = str(req.query.q, 80).toLowerCase();
+  if (q) list = list.filter((p) => [p.orderNumber, p.customer, p.txnId, p.ref].join(' ').toLowerCase().includes(q));
+  const total = (k) => round2(list.filter((p) => p.kind === k && p.status === 'success').reduce((a, p) => a + p.amount, 0));
+  const live = col('orders').filter((o) => o.status !== 'cancelled');
+  const brief = (o) => ({ id: o.id, number: o.number, name: o.address?.name || '', status: o.status, paymentMethod: o.paymentMethod, total: o.total, amountPaid: o.amountPaid || 0, amountRefunded: o.amountRefunded || 0, amountDue: o.amountDue || 0, overpaid: o.overpaid || 0, refundPending: o.refundPending || 0, createdAt: o.createdAt });
+  res.json({
+    list: list.slice(0, 500).map(({ raw, ...p }) => p),
+    phonepe: phonepeConfigured(),
+    razorpay: razorpayConfigured(),
+    ...(orderId ? {} : {
+      count: list.length,
+      received: total('payment'),
+      refunded: total('refund'),
+      refundsDue: col('orders').filter((o) => (o.refundDue || o.overpaid > 0) && refundableNow(o) > 0.5).map(brief),
+      codToCollect: live.filter((o) => o.paymentMethod === 'cod' && o.status === 'delivered' && (o.amountDue || 0) > 0).map(brief),
+    }),
+  });
 });
-r.post('/orders/:id/payments', (req, res) => {
+// A second click on the same form sends the same key, so the same money is never recorded or refunded twice.
+const recentMoney = new Map();
+function onceKey(req) {
+  const key = str(req.headers['idempotency-key'] || req.body.requestId, 80);
+  if (!key) return () => {};
+  const id = `${req.path}|${key}`;
+  if (recentMoney.has(id)) throw Object.assign(new Error('This was already saved. Refresh the page to see it.'), { status: 409 });
+  recentMoney.set(id, Date.now());
+  for (const [k, at] of recentMoney) if (Date.now() - at > 15 * 60e3) recentMoney.delete(k);
+  return () => recentMoney.delete(id);
+}
+
+r.post('/orders/:id/payments', async (req, res, next) => {
+  if (!findById('orders', req.params.id)) return res.status(404).json({ error: 'Not found' });
+  let undo = () => {};
+  try {
+    undo = onceKey(req);
+    res.json(await withOrderMoney(req.params.id, async () => {
+      const o = findById('orders', req.params.id);
+      const amount = round2(Number(req.body.amount) || 0);
+      if (amount <= 0) throw bad('Enter the amount received.');
+      const due = round2(o.total - (o.amountPaid || 0));
+      if (amount > due + 0.5) throw bad(`Only ₹${due} is due on this order.`);
+      const ref = str(req.body.ref, 80);
+      if (ref && col('payments').some((p) => p.kind === 'payment' && p.status === 'success' && p.ref.toLowerCase() === ref.toLowerCase())) throw bad(`A payment with reference ${ref} is already recorded.`);
+      const row = recordPayment(o, { provider: 'manual', method: str(req.body.method, 20) || 'upi', amount, ref, note: str(req.body.note), by: req.admin.name });
+      return persistMoney(o.id, row.id);
+    }));
+  } catch (e) { undo(); e.status ? res.status(e.status).json({ error: e.message }) : next(e); }
+});
+r.post('/orders/:id/refund', managerOnly, async (req, res, next) => {
   const o = findById('orders', req.params.id);
   if (!o) return res.status(404).json({ error: 'Not found' });
   const amount = round2(Number(req.body.amount) || 0);
-  if (amount <= 0) return res.status(400).json({ error: 'Enter the amount received.' });
-  if (amount > round2(o.total - (o.amountPaid || 0)) + 0.5) return res.status(400).json({ error: `Only ₹${round2(o.total - (o.amountPaid || 0))} is due on this order.` });
-  recordPayment(o, { provider: 'manual', method: str(req.body.method, 20) || 'upi', amount, ref: str(req.body.ref, 80), note: str(req.body.note), by: req.admin.name });
-  res.json(findById('orders', o.id));
-});
-r.post('/orders/:id/refund', managerOnly, async (req, res) => {
-  const o = findById('orders', req.params.id);
-  if (!o) return res.status(404).json({ error: 'Not found' });
-  const amount = round2(Number(req.body.amount) || 0);
-  const refundable = round2((o.amountPaid || 0) - (o.amountRefunded || 0));
-  if (amount <= 0 || amount > refundable + 0.01) return res.status(400).json({ error: `You can refund up to ₹${refundable}.` });
   const reason = str(req.body.reason, 200);
-  const original = col('payments').find((p) => p.orderId === o.id && p.provider === 'phonepe' && p.kind === 'payment' && p.status === 'success' && p.amount >= amount);
-  if (req.body.via === 'phonepe') {
-    if (!original) return res.status(400).json({ error: 'No online payment large enough to refund through PhonePe. Refund manually instead.' });
-    const txnId = newTxnId(`R${o.number}`);
-    try {
-      const out = await phonepeRefund({ originalTxnId: original.txnId, refundTxnId: txnId, amount, userId: o.userId || `G${o.id}` });
-      recordPayment(o, { kind: 'refund', provider: 'phonepe', method: 'online', amount, status: out.state, txnId, note: reason, by: req.admin.name, raw: out.raw });
-    } catch (e) {
-      return res.status(e.status || 502).json({ error: e.message });
-    }
-  } else {
-    recordPayment(o, { kind: 'refund', provider: 'manual', method: str(req.body.method, 20) || 'upi', amount, ref: str(req.body.ref, 80), note: reason, by: req.admin.name });
-  }
+  const via = ['razorpay', 'phonepe'].includes(req.body.via) ? req.body.via : '';
+  let row;
+  let undo = () => {};
+  try {
+    undo = onceKey(req);
+    row = await withOrderMoney(o.id, async () => {
+      const refundable = refundableNow(o);
+      if (amount <= 0 || amount > refundable + 0.01) throw bad(`You can refund up to ₹${refundable}.${o.refundPending ? ` ₹${o.refundPending} is already on its way.` : ''}`);
+      if (via) {
+        const payment = refundablePayment(o.id, via, amount);
+        if (!payment) throw bad(`No ${via === 'razorpay' ? 'Razorpay' : 'PhonePe'} payment large enough for this refund. Refund manually instead.`);
+        return refundOnline({ order: o, payment, amount, reason, by: req.admin.name });
+      }
+      const made = recordPayment(o, { kind: 'refund', provider: 'manual', method: str(req.body.method, 20) || 'upi', amount, ref: str(req.body.ref, 80), note: reason, by: req.admin.name });
+      await persistMoney(o.id, made.id);
+      return made;
+    });
+  } catch (e) { undo(); return e.status ? res.status(e.status).json({ error: e.message }) : next(e); }
   if (req.body.restock && !o.stockRestored) restoreStock(o);
-  update('orders', o.id, { refundDue: false });
-  sendMail({
+  const left = findById('orders', o.id);
+  update('orders', o.id, { refundDue: !!o.refundDue && (left.amountPaid || 0) - (left.amountRefunded || 0) > 0.5 });
+  // Tell the customer only once the refund is certain.
+  if (row.status === 'success' || via === 'phonepe') sendMail({
     to: o.address.email,
     subject: `Refund processed for order ${o.number} — Koncept Print`,
     text: `Hi ${o.address.name},\n\nWe have refunded ₹${amount} for order ${o.number}${reason ? ` (${reason})` : ''}. It usually reaches your account in 5–7 working days.\n\n— Koncept Print`,
@@ -282,47 +334,48 @@ r.post('/orders/:id/refund', managerOnly, async (req, res) => {
       ],
     }),
   });
-  res.json(findById('orders', o.id));
+  res.json({ ...findById('orders', o.id), refundStatus: row.status });
 });
-r.post('/orders/:id/reconcile', async (req, res) => {
+r.post('/orders/:id/reconcile', async (req, res, next) => {
   const o = findById('orders', req.params.id);
   if (!o) return res.status(404).json({ error: 'Not found' });
-  res.json(await reconcileOrder(o.id));
+  try { res.json(await reconcileOrder(o.id)); } catch (e) { e.status ? res.status(e.status).json({ error: e.message }) : next(e); }
 });
 
-r.post('/orders/:id/partial-refund', managerOnly, async (req, res) => {
+r.post('/orders/:id/partial-refund', managerOnly, async (req, res, next) => {
   const o = findById('orders', req.params.id);
   if (!o) return res.status(404).json({ error: 'Not found' });
   const returnItems = Array.isArray(req.body.returnItems) ? req.body.returnItems : [];
   if (!returnItems.length) return res.status(400).json({ error: 'Provide returnItems [{ productId, qty }].' });
+  const work = () => calculatePartialRefund({ order: { ...o, amountRefunded: round2((o.amountRefunded || 0) + (o.refundPending || 0)) }, returnItems });
+  if (req.body.dryRun) return res.json(work());
 
-  const calc = calculatePartialRefund({ order: o, returnItems });
-  if (req.body.dryRun) return res.json(calc);
-  if (calc.refundableAmount <= 0) {
-    return res.status(400).json({ error: 'Refundable amount after coupon adjustment is ₹0.', ...calc });
-  }
-
-  const reason = str(req.body.reason, 200) || (calc.couponClawback > 0 ? `Partial return (₹${calc.couponClawback} coupon adjusted)` : 'Partial return');
-  const rzpOrig = col('payments').find((p) => p.orderId === o.id && p.provider === 'razorpay' && p.kind === 'payment' && p.status === 'success' && p.amount >= calc.refundableAmount);
-  if (req.body.via === 'razorpay' || (!req.body.via && razorpayConfigured() && rzpOrig)) {
-    if (!rzpOrig) return res.status(400).json({ error: 'No Razorpay capture large enough for partial refund.' });
-    try {
-      const ref = await refundRazorpayPayment({ paymentId: rzpOrig.txnId, amountRs: calc.refundableAmount, notes: { reason } });
-      recordPayment(o, { kind: 'refund', provider: 'razorpay', method: 'online', amount: calc.refundableAmount, status: 'success', txnId: ref.id, ref: rzpOrig.txnId, note: reason, by: req.admin.name, raw: ref });
-    } catch (e) {
-      return res.status(e.status || 502).json({ error: e.message });
-    }
-  } else {
-    recordPayment(o, { kind: 'refund', provider: 'manual', method: str(req.body.method, 20) || 'upi', amount: calc.refundableAmount, note: reason, by: req.admin.name });
-  }
-  res.json({ order: findById('orders', o.id), ...calc });
+  let undo = () => {};
+  try {
+    undo = onceKey(req);
+    res.json(await withOrderMoney(o.id, async () => {
+      const calc = work();
+      if (calc.refundableAmount <= 0) throw bad('Refundable amount after coupon adjustment is ₹0.');
+      const amount = calc.refundableAmount;
+      const reason = str(req.body.reason, 200) || (calc.couponClawback > 0 ? `Partial return (₹${calc.couponClawback} coupon adjusted)` : 'Partial return');
+      // Without a choice, the money goes back the way it came.
+      const via = ['razorpay', 'phonepe'].includes(req.body.via) ? req.body.via : req.body.via ? '' : ['phonepe', 'razorpay'].find((v) => refundablePayment(o.id, v, amount)) || '';
+      const payment = via && refundablePayment(o.id, via, amount);
+      if (req.body.via && via && !payment) throw bad(`No ${via === 'razorpay' ? 'Razorpay' : 'PhonePe'} payment large enough for this refund.`);
+      const row = payment
+        ? await refundOnline({ order: o, payment, amount, reason, by: req.admin.name })
+        : recordPayment(o, { kind: 'refund', provider: 'manual', method: str(req.body.method, 20) || 'upi', amount, note: reason, by: req.admin.name });
+      return { order: await persistMoney(o.id, row.id), sentOnline: Boolean(payment), refundStatus: row.status, ...calc };
+    }));
+  } catch (e) { undo(); e.status ? res.status(e.status).json({ error: e.message }) : next(e); }
 });
 
-r.post('/orders/:id/shiprocket', async (req, res) => {
-  const o = findById('orders', req.params.id);
-  if (!o) return res.status(404).json({ error: 'Not found' });
-  const jobId = await enqueueJob('shiprocket_create', { orderId: o.id });
-  res.json({ ok: true, jobId });
+// Checks the saved PhonePe keys by logging in. No money moves.
+r.post('/phonepe/test', managerOnly, async (_req, res) => {
+  try { await resetPhonepeSession(); res.json(await testPhonepe()); } catch (e) {
+    // Never 401 here: that would log the admin out of the panel.
+    res.status(e.status === 501 ? 400 : 502).json({ error: e.status === 501 ? 'Save the PhonePe Client ID and Client Secret first.' : e.message });
+  }
 });
 
 r.get('/queue/status', async (_req, res) => {
@@ -396,15 +449,21 @@ r.post('/orders/bulk', (req, res) => {
   const status = req.body.status;
   if (!ORDER_STATUSES.includes(status)) return res.status(400).json({ error: 'Pick a status.' });
   let n = 0;
+  const skipped = [];
   for (const id of ids) {
     const o = findById('orders', id);
     if (!o || o.status === status) continue;
+    // Same rules as changing one order, so a delivered order cannot be bulk-cancelled.
+    if (!canTransitionOrderStatus(o.status, status)) { skipped.push(o.number); continue; }
     if (status === 'cancelled') restoreStock(o);
-    const out = update('orders', o.id, { status, timeline: [...(o.timeline || []), { status, at: new Date().toISOString(), note: `Bulk update by ${req.admin.name}` }] });
+    const owed = status === 'cancelled' && (o.amountPaid || 0) - (o.amountRefunded || 0) > 0.5;
+    const out = update('orders', o.id, { status, ...(owed ? { refundDue: true } : {}), timeline: [...(o.timeline || []), { status, at: new Date().toISOString(), note: `Bulk update by ${req.admin.name}` }] });
+    if (status === 'cancelled') cancelShipmentLater(out);
+    if (status === 'confirmed' && !out.shiprocketOrderId) enqueueJob('shiprocket_create', { orderId: out.id });
     notifyCustomer(out, status);
     n++;
   }
-  res.json({ updated: n });
+  res.json({ updated: n, skipped });
 });
 
 // ---------- Products: duplicate & bulk ----------
@@ -507,10 +566,12 @@ r.patch('/staff/:id', ownerOnly, (req, res) => {
   if (req.body.password) {
     if (String(req.body.password).length < 6) return res.status(400).json({ error: 'Password must be at least 6 characters.' });
     patch.passwordHash = bcrypt.hashSync(req.body.password, 10);
+    patch.weakPassword = String(req.body.password).length < 8;
   }
   const owners = col('admins').filter((x) => (x.role || 'owner') === 'owner' && x.active !== false && x.id !== a.id);
   if ((a.role || 'owner') === 'owner' && ((patch.role && patch.role !== 'owner') || patch.active === false) && !owners.length) return res.status(400).json({ error: 'Keep at least one active owner.' });
-  res.json(publicUser(update('admins', a.id, patch)));
+  const saved = update('admins', a.id, patch);
+  res.json({ ...publicUser(saved), ...(patch.passwordHash && a.id === req.admin.id ? { token: signToken({ sub: a.id, role: 'admin', staffRole: saved.role || 'owner' }, '7d') } : {}) });
 });
 r.delete('/staff/:id', ownerOnly, (req, res) => {
   if (req.params.id === req.admin.id) return res.status(400).json({ error: 'You cannot delete yourself.' });
