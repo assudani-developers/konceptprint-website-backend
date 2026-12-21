@@ -144,6 +144,7 @@ export async function createOrderAtomic(body, user, { by = 'customer', allowAnyM
         creditDueAt: method === 'credit' ? new Date(Date.now() + q.payment.credit.days * 864e5).toISOString() : null,
         status: 'placed',
         source: s(body.source).slice(0, 20) || 'web',
+        adsConsent: body.adsConsent === true,
         createdBy: by,
         timeline: [{ status: 'placed', at: now, note: by === 'customer' ? 'Order placed' : `Order created by ${by}` }],
       };

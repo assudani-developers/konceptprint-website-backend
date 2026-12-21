@@ -236,7 +236,7 @@ You may download your personal data or permanently delete your account directly 
 We use encrypted connections (HTTPS), hashed passwords, access controls and regular backups. No system is completely secure, so please keep your password private and tell us at once if you suspect misuse.
 
 ## Cookies
-We use a small number of cookies and local storage to keep you signed in, remember your cart and understand site usage. See our [cookie policy](/policies/cookie-policy).
+We use a small number of cookies and local storage to keep you signed in, remember your cart and understand site usage. Statistics and marketing cookies are used only if you allow them. See our [cookie policy](/policies/cookie-policy).
 
 ## Children
 Our services are not meant for children under 18. We do not knowingly collect their data.
@@ -344,12 +344,14 @@ This site uses cookies and similar storage on your device.
 ## What we use
 - **Essential:** to keep you signed in, remember your cart and keep checkout secure. The site does not work properly without these.
 - **Preferences:** to remember choices such as a logo you are previewing. These stay in your browser.
-- **Analytics:** to count visits and see which pages are used, so we can improve the site. This information is not used to identify you.
+- **Our own visit counter:** counts visits and pages so we can improve the site. It uses no cookies and does not identify you.
+- **Statistics (only with your permission):** Google Analytics cookies that show us how people use the site.
+- **Marketing (only with your permission):** Meta (Facebook and Instagram) cookies that measure our ads. If you allow this, we may also share your order details with Meta in protected (hashed) form.
 
-We do not use advertising cookies or sell browsing data.
+Statistics and marketing cookies stay off until you allow them. We do not sell browsing data.
 
 ## Managing cookies
-You can clear or block cookies in your browser settings. Blocking essential cookies will sign you out and empty your cart.
+Choose **Cookie settings** at the bottom of any page to change your choice at any time. You can also clear or block cookies in your browser settings. Blocking essential storage will sign you out and empty your cart.
 
 ## Questions
 Write to {{email}}.
