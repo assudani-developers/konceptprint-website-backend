@@ -3,7 +3,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import express from 'express';
 import { loadDb, close, insert, findById, getSnapshot, getPool } from './lib/db.js';
-import { identifyToken, requireAdmin } from './lib/auth.js';
+import { identifyToken } from './lib/auth.js';
 import {
   corsMiddleware,
   createErrorTracker,
@@ -18,6 +18,7 @@ import { getRealtimeClientCount, initRealtime } from './lib/infra/realtime.js';
 import { syncActiveShipments } from './lib/shipments.js';
 import { runJsonBackup } from './lib/infra/backup.js';
 import authRoutes from './routes/auth.js';
+import accountRoutes from './routes/account.js';
 import catalogRoutes from './routes/catalog.js';
 import orderRoutes from './routes/orders.js';
 import quoteRoutes from './routes/quotes.js';
@@ -28,7 +29,6 @@ import { mayViewOrder } from './lib/orderAccess.js';
 import { startLiveUpdates } from './lib/live.js';
 import paymentRoutes, { sweepUnpaid } from './routes/payments.js';
 import shippingRoutes from './routes/shipping.js';
-import { createWaRouter, createWaWebhookRouter } from './routes/wa.js';
 import { registerBackgroundWorkers, startOutboxDispatcher, stopOutboxDispatcher } from './lib/workers.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -125,6 +125,7 @@ app.get('/api/health', async (_req, res) => {
 // Generous authenticated admin limiter so normal daily admin workflows stay smooth while blocking abuse.
 app.use('/api/admin', createSmartRateLimiter({ tier: 'admin', windowMs: 60e3, max: 400, banAfterHits: 1200, banSeconds: 600 }));
 app.use('/api/auth', authRoutes);
+app.use('/api/account', accountRoutes);
 app.use('/api', createSmartRateLimiter({ tier: 'public', windowMs: 60e3, max: 240, banAfterHits: 700, banSeconds: 600 }), catalogRoutes);
 app.use('/api/orders', orderRoutes);
 app.use('/api/quotes', quoteRoutes);
@@ -132,12 +133,7 @@ app.use('/api/showcases', showcaseRoutes);
 app.use('/api/uploads', uploadRoutes);
 app.use('/api/payments', paymentRoutes);
 app.use('/api/shipping', shippingRoutes);
-const requireWaAccess = (req, res, next) => (['owner', 'manager', 'sales'].includes(req.admin?.role || 'owner') ? next() : res.status(403).json({ error: 'WhatsApp CRM requires owner, manager, or sales permissions.' }));
-
 app.use('/api/admin', adminRoutes);
-app.use('/api/admin/wa', requireAdmin, requireWaAccess, createWaRouter());
-app.use('/api/webhook/whatsapp', createWaWebhookRouter());
-app.use('/api/wa', requireAdmin, requireWaAccess, createWaRouter());
 
 app.use((req, res) => res.status(404).json({ error: `No route ${req.method} ${req.path}` }));
 app.use(errorTracker.middleware);

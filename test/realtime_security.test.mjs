@@ -49,7 +49,7 @@ test('live updates reach the right people only', { skip }, async (t) => {
     return s;
   };
   const events = (s, ev) => s.got.filter(([e]) => e === ev).map(([, d]) => d);
-  const product = (await call('GET', '/api/admin/products', undefined, owner)).body.find((p) => p.active && !p.trackStock && p.tiers?.length && !(p.customFields || []).some((f) => f.required));
+  const product = (await call('GET', '/api/admin/products', undefined, owner)).body.find((p) => p.active && !p.trackStock && p.tiers?.length && !(p.customFields || []).some((f) => f.required && !f.default));
   const { order } = (await call('POST', '/api/orders', {
     paymentMethod: 'cod', items: [{ productId: product.id, qty: product.tiers[0].min, selections: {}, artwork: { type: 'later' } }],
     address: { name: 'Asha Rao', phone: '9811122233', email: 'asha@example.com', line1: 'Plot 9', city: 'Pune', state: 'Maharashtra', pincode: '411001' },

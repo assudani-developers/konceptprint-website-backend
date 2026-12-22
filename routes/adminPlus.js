@@ -24,8 +24,10 @@ import { cancelShipmentLater } from '../lib/shipments.js';
 import { notifyCustomer } from '../lib/notify.js';
 import { sendMail, getSmtpConfig } from '../lib/mailer.js';
 import { renderNotificationEmail, renderOtpEmail, renderPromotionalEmail } from '../lib/emailTemplates.js';
+import { moveWallet, refundToWallet, returnWalletMoney, walletView, withWallet } from '../lib/wallet.js';
 import { ORDER_STATUSES, createOrder, restoreStock } from './orders.js';
 import { reconcileOrder } from './payments.js';
+import { storeUrl } from '../lib/storeUrl.js';
 
 const r = Router();
 const str = (v, n = 500) => String(v ?? '').trim().slice(0, n);
@@ -262,6 +264,12 @@ r.get('/payments', (req, res) => {
     }),
   });
 });
+/** The full history of one payment or one order: every status change with the gateway's own answer. */
+r.get('/payments/logs', (req, res) => {
+  const { orderId, paymentId } = req.query;
+  if (!orderId && !paymentId) return res.status(400).json({ error: 'Choose a payment or an order.' });
+  res.json(col('paymentLogs').filter((x) => (!paymentId || x.paymentId === paymentId) && (!orderId || x.orderId === orderId)).sort((a, b) => String(a.at).localeCompare(String(b.at))).slice(-300));
+});
 // A second click on the same form sends the same key, so the same money is never recorded or refunded twice.
 const recentMoney = new Map();
 function onceKey(req) {
@@ -297,7 +305,7 @@ r.post('/orders/:id/refund', managerOnly, async (req, res, next) => {
   if (!o) return res.status(404).json({ error: 'Not found' });
   const amount = round2(Number(req.body.amount) || 0);
   const reason = str(req.body.reason, 200);
-  const via = ['razorpay', 'phonepe'].includes(req.body.via) ? req.body.via : '';
+  const via = ['razorpay', 'phonepe', 'wallet'].includes(req.body.via) ? req.body.via : '';
   let row;
   let undo = () => {};
   try {
@@ -305,6 +313,7 @@ r.post('/orders/:id/refund', managerOnly, async (req, res, next) => {
     row = await withOrderMoney(o.id, async () => {
       const refundable = refundableNow(o);
       if (amount <= 0 || amount > refundable + 0.01) throw bad(`You can refund up to ₹${refundable}.${o.refundPending ? ` ₹${o.refundPending} is already on its way.` : ''}`);
+      if (via === 'wallet') return refundToWallet({ order: o, amount, reason, by: req.admin.name, key: `refund:${uid()}` });
       if (via) {
         const payment = refundablePayment(o.id, via, amount);
         if (!payment) throw bad(`No ${via === 'razorpay' ? 'Razorpay' : 'PhonePe'} payment large enough for this refund. Refund manually instead.`);
@@ -322,11 +331,11 @@ r.post('/orders/:id/refund', managerOnly, async (req, res, next) => {
   if (row.status === 'success' || via === 'phonepe') sendMail({
     to: o.address.email,
     subject: `Refund processed for order ${o.number} — Koncept Print`,
-    text: `Hi ${o.address.name},\n\nWe have refunded ₹${amount} for order ${o.number}${reason ? ` (${reason})` : ''}. It usually reaches your account in 5–7 working days.\n\n— Koncept Print`,
+    text: `Hi ${o.address.name},\n\nWe have refunded ₹${amount} for order ${o.number}${reason ? ` (${reason})` : ''}. ${via === 'wallet' ? 'It is in your wallet now and you can use it on your next order.' : 'It usually reaches your account in 5–7 working days.'}\n\n— Koncept Print`,
     html: renderNotificationEmail({
       eyebrow: 'Refund Confirmation',
       title: `Refund of ₹${Number(amount).toLocaleString('en-IN')} initiated`,
-      intro: `Hi ${o.address.name || 'there'}, your refund for order ${o.number} has been processed and usually reflects within 5–7 working days.`,
+      intro: `Hi ${o.address.name || 'there'}, your refund for order ${o.number} has been ${via === 'wallet' ? 'added to your wallet. You can use it on your next order.' : 'processed and usually reflects within 5–7 working days.'}`,
       rows: [
         { label: 'Order Number', value: o.number },
         { label: 'Refund Amount', value: `₹${Number(amount).toLocaleString('en-IN')}` },
@@ -335,6 +344,21 @@ r.post('/orders/:id/refund', managerOnly, async (req, res, next) => {
     }),
   });
   res.json({ ...findById('orders', o.id), refundStatus: row.status });
+});
+// Store credit: add or take back money in a customer's wallet. Every change stays in the list with a name and reason.
+r.post('/customers/:id/wallet', managerOnly, async (req, res, next) => {
+  const u = findById('users', req.params.id);
+  if (!u) return res.status(404).json({ error: 'Not found' });
+  const amount = round2(Number(req.body.amount) || 0);
+  const reason = str(req.body.reason, 200);
+  let undo = () => {};
+  try {
+    if (!amount || Math.abs(amount) > 100000) throw bad('Enter an amount up to ₹1,00,000.');
+    if (!reason) throw bad('Write a reason. The customer sees it.');
+    undo = onceKey(req);
+    await withWallet(u.id, () => moveWallet({ userId: u.id, amount, reason, key: `admin:${uid()}`, by: req.admin.name }));
+    res.json(walletView(u.id));
+  } catch (e) { undo(); e.status ? res.status(e.status).json({ error: e.message }) : next(e); }
 });
 r.post('/orders/:id/reconcile', async (req, res, next) => {
   const o = findById('orders', req.params.id);
@@ -444,7 +468,7 @@ r.post('/orders', (req, res) => {
   if (req.body.markPaid) recordPayment(out.order, { provider: 'manual', method: str(req.body.paidVia, 20) || req.body.paymentMethod, amount: out.order.total, ref: str(req.body.paidRef, 80), by: req.admin.name });
   res.json(findById('orders', out.order.id));
 });
-r.post('/orders/bulk', (req, res) => {
+r.post('/orders/bulk', async (req, res) => {
   const ids = Array.isArray(req.body.ids) ? req.body.ids : [];
   const status = req.body.status;
   if (!ORDER_STATUSES.includes(status)) return res.status(400).json({ error: 'Pick a status.' });
@@ -461,6 +485,7 @@ r.post('/orders/bulk', (req, res) => {
     if (status === 'cancelled') cancelShipmentLater(out);
     if (status === 'confirmed' && !out.shiprocketOrderId) enqueueJob('shiprocket_create', { orderId: out.id });
     notifyCustomer(out, status);
+    if (status === 'cancelled') await returnWalletMoney(o.id).catch((e) => console.error('Wallet part will be returned by the sweep:', e.message));
     n++;
   }
   res.json({ updated: n, skipped });
@@ -473,7 +498,7 @@ r.post('/products/:id/duplicate', (req, res) => {
   const { id, createdAt, updatedAt, ...rest } = p;
   let slug = `${p.slug}-copy`;
   while (col('products').some((x) => x.slug === slug)) slug += '-1';
-  const copy = insert('products', { ...structuredClone(rest), name: `${p.name} (copy)`, slug: slugify(slug), sku: `${p.sku || 'KP'}-C${uid().slice(0, 3).toUpperCase()}`, active: false, stock: 0, featured: false });
+  const copy = insert('products', { ...structuredClone(rest), name: `${p.name} (copy)`, slug: slugify(slug), sku: `${p.sku || 'KP'}-C${uid().slice(0, 3).toUpperCase()}`, active: false, status: 'draft', stock: 0, featured: false, ...(rest.variants?.length ? { variants: rest.variants.map((v) => ({ ...v, id: uid(), stock: v.stock == null ? null : 0 })) } : {}) });
   res.json(copy);
 });
 r.post('/products/bulk', (req, res) => {
@@ -496,13 +521,13 @@ r.get('/carts', (_req, res) => {
   const cutoff = Date.now() - mins * 60e3;
   res.json(col('carts')
     .filter((c) => !c.orderId && c.items?.length && new Date(c.updatedAt || c.createdAt).getTime() < cutoff)
-    .map((c) => ({ ...c, recoverUrl: `${process.env.STORE_URL || 'http://localhost:3000'}/cart?restore=${c.id}`, items: c.items.map((i) => ({ ...i, name: findById('products', i.productId)?.name || 'Removed product' })) })));
+    .map((c) => ({ ...c, recoverUrl: `${storeUrl()}/cart?restore=${c.id}`, items: c.items.map((i) => ({ ...i, name: findById('products', i.productId)?.name || 'Removed product' })) })));
 });
 r.post('/carts/:id/remind', (req, res) => {
   const c = findById('carts', req.params.id);
   if (!c) return res.status(404).json({ error: 'Not found' });
   if (!c.email) return res.status(400).json({ error: 'No email on this checkout. Use WhatsApp instead.' });
-  const url = `${process.env.STORE_URL || 'http://localhost:3000'}/cart?restore=${c.id}`;
+  const url = `${storeUrl()}/cart?restore=${c.id}`;
   const msgExtra = str(req.body.message, 500);
   sendMail({
     to: c.email,

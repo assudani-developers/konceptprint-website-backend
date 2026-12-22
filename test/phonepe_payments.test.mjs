@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import http from 'node:http';
+import pg from 'pg';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -63,6 +64,8 @@ test('PhonePe v2: pay once, trust only PhonePe, refund once', { skip }, async (t
   const { buildSeed } = await import('../data/seed.js');
   const { closeRedis } = await import('../lib/infra/redisClient.js');
   const bcrypt = (await import('bcryptjs')).default;
+  const sql = new pg.Client({ connectionString: DB_URL });
+  await sql.connect();
   await loadDb();
   await resetWithSeed(buildSeed());
   insert('admins', { name: 'owner', email: 'owner@pp.test', role: 'owner', active: true, passwordHash: bcrypt.hashSync('Passw0rd!', 4) });
@@ -72,7 +75,7 @@ test('PhonePe v2: pay once, trust only PhonePe, refund once', { skip }, async (t
     cwd: DIR, stdio: 'ignore',
     env: { ...process.env, PORT: String(PORT), NODE_ENV: 'test', JWT_SECRET: 'pp-test', STORE_URL: 'https://shop.example', REDIS_PREFIX: `kp:pp:${Date.now()}:`, PHONEPE_API_BASE: `http://127.0.0.1:${mock.address().port}`, RAZORPAY_KEY_ID: 'rzp_test_x', RAZORPAY_KEY_SECRET: 'y' },
   });
-  t.after(async () => { proc.kill('SIGKILL'); mock.closeAllConnections(); mock.close(); await wait(100); });
+  t.after(async () => { await sql.end(); proc.kill('SIGKILL'); mock.closeAllConnections(); mock.close(); await wait(100); });
   for (let i = 0; i < 60; i += 1) { if (await fetch(`${BASE}/api/health`).then((r) => r.ok).catch(() => false)) break; await wait(150); }
 
   const call = async (method, url, body, headers = {}) => {
@@ -81,7 +84,7 @@ test('PhonePe v2: pay once, trust only PhonePe, refund once', { skip }, async (t
   };
   const { token } = (await call('POST', '/api/admin/login', { email: 'owner@pp.test', password: 'Passw0rd!' })).body;
   const admin = (method, url, body) => call(method, `/api/admin${url}`, body, { Authorization: `Bearer ${token}` });
-  const product = (await admin('GET', '/products')).body.find((p) => p.active && !p.trackStock && p.tiers?.length && !(p.customFields || []).some((f) => f.required));
+  const product = (await admin('GET', '/products')).body.find((p) => p.active && !p.trackStock && p.tiers?.length && !(p.customFields || []).some((f) => f.required && !f.default));
   const newOrder = async () => {
     const r = await call('POST', '/api/orders', {
       paymentMethod: 'phonepe', items: [{ productId: product.id, qty: product.tiers[0].min, selections: {}, artwork: { type: 'later' } }],
@@ -205,5 +208,95 @@ test('PhonePe v2: pay once, trust only PhonePe, refund once', { skip }, async (t
     refundMode = 'refuse';
     assert.equal((await admin('POST', `/orders/${o.id}/refund`, { amount: 5, via: 'phonepe', reason: 'z', requestId: 'r3' })).status, 400);
     assert.equal((await get(o)).refundPending, 20);
+  });
+
+  await t.test('leaving the pay page without paying is told apart from a payment on its way', async () => {
+    const o = await newOrder();
+    const txn = txnOf(await start(o));
+    assert.equal((await check(o)).body.trying, false, 'nobody tried to pay');
+    orders.get(txn).paymentDetails = [{ state: 'PENDING' }];
+    assert.equal((await check(o)).body.trying, true, 'the bank is still deciding');
+    down = true;
+    assert.equal((await check(o)).body.trying, true, 'no answer from PhonePe must never read as "not paid"');
+    down = false;
+    finish(txn, 'COMPLETED');
+    const paid = (await check(o)).body;
+    assert.equal(paid.order.paymentStatus, 'paid');
+    for (const secret of ['paidStepsDue', 'idempotencyKey', 'idempotencyRequest']) assert.equal(secret in paid.order, false);
+  });
+
+  const events = async (o) => (await sql.query('SELECT event_type, payload FROM outbox_events WHERE aggregate_id = $1', [o.id])).rows;
+  const count = (list, type) => list.filter((e) => e.event_type === type).length;
+
+  await t.test('the shipment and emails after a payment are queued exactly once', async () => {
+    const o = await newOrder();
+    const txn = txnOf(await start(o));
+    finish(txn, 'COMPLETED');
+    const payload = { merchantOrderId: txn, state: 'COMPLETED' };
+    await Promise.all([hook(payload), check(o), hook(payload), check(o)]);
+    const list = await events(o);
+    assert.equal(count(list, 'shiprocket_create'), 1);
+    assert.equal(list.filter((e) => e.event_type === 'mail' && e.payload.to === 'asha@example.com').length, 1);
+  });
+
+  await t.test('if they cannot be stored at that moment, the next check stores them', async () => {
+    const o = await newOrder();
+    finish(txnOf(await start(o)), 'COMPLETED');
+    await sql.query('ALTER TABLE outbox_events RENAME TO outbox_away');
+    try {
+      assert.equal((await check(o)).body.order.paymentStatus, 'paid', 'the payment itself is still booked');
+    } finally { await sql.query('ALTER TABLE outbox_away RENAME TO outbox_events'); }
+    assert.equal(count(await events(o), 'shiprocket_create'), 0);
+    await check(o);
+    await check(o);
+    assert.equal(count(await events(o), 'shiprocket_create'), 1);
+  });
+
+  await t.test('money for a cancelled order is flagged for refund and nothing is shipped', async () => {
+    const o = await newOrder();
+    const txn = txnOf(await start(o));
+    assert.equal((await admin('PATCH', `/orders/${o.id}`, { status: 'cancelled' })).status, 200);
+    finish(txn, 'COMPLETED');
+    await check(o);
+    const now = await get(o);
+    assert.deepEqual([now.status, now.refundDue], ['cancelled', true]);
+    const list = await events(o);
+    assert.equal(count(list, 'shiprocket_create') + count(list, 'wa_order_confirm'), 0);
+    const mail = list.filter((e) => e.event_type === 'mail' && e.payload.to === 'asha@example.com');
+    assert.equal(mail.length, 1);
+    assert.match(mail[0].payload.text, /already cancelled/);
+  });
+
+  await t.test('no pay page opens when the attempt could not be written down', async () => {
+    const o = await newOrder();
+    const before = orders.size;
+    await sql.query('ALTER TABLE payments RENAME TO payments_away');
+    let r;
+    try { r = await start(o); } finally { await sql.query('ALTER TABLE payments_away RENAME TO payments'); }
+    assert.equal(r.status, 503);
+    assert.match(r.body.error, /Nothing was charged/);
+    assert.equal(orders.size, before, 'PhonePe was not asked');
+    assert.equal((await start(o)).status, 200, 'works again afterwards');
+  });
+
+  await t.test('the same order sent again gives the first order back', async () => {
+    const body = (extra = {}) => ({
+      paymentMethod: 'phonepe', idempotencyKey: `same-${Date.now()}`, items: [{ productId: product.id, qty: product.tiers[0].min, selections: {}, artwork: { type: 'later' } }],
+      address: { name: 'Asha Rao', phone: '9812345678', email: 'asha@example.com', line1: 'Plot 9', city: 'Pune', state: 'Maharashtra', pincode: '411001' }, ...extra,
+    });
+    const place = (b) => call('POST', '/api/orders', b);
+    const b = body();
+    const made = await Promise.all([place(b), place(b), place(b)]);
+    assert.equal(new Set(made.map((x) => x.body.order?.id)).size, 1);
+    const [{ body: { order: o } }] = made;
+    finish(txnOf(await start(o)), 'COMPLETED');
+    await check(o);
+    assert.equal((await place(b)).body.order.paymentStatus, 'paid', 'the answer shows the order as it is now');
+    assert.equal((await place({ ...b, address: { ...b.address, city: 'Mumbai' } })).status, 409, 'one key cannot be used for another order');
+
+    // A refused order is not remembered: the customer fixes it and tries again.
+    const c = body({ idempotencyKey: `fix-${Date.now()}`, couponCode: 'NOSUCHCODE' });
+    assert.equal((await place(c)).status, 400);
+    assert.equal((await place({ ...c, couponCode: undefined })).status, 200);
   });
 });

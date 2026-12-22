@@ -79,7 +79,7 @@ export const upload = (exts = ALLOWED, maxMb = 25) =>
 import { rateLimit } from '../lib/rateLimit.js';
 
 const r = Router();
-r.post('/', rateLimit({ windowMs: 10 * 60e3, max: 40 }), (req, res) => {
+r.post('/', rateLimit({ windowMs: 10 * 60e3, max: 130 }), (req, res) => {
   fs.mkdirSync(UPLOAD_DIR, { recursive: true });
   upload().single('file')(req, res, async (err) => {
     if (err) return res.status(400).json({ error: err.message });

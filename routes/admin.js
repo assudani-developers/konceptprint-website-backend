@@ -2,16 +2,21 @@ import { Router } from 'express';
 import fs from 'fs';
 import path from 'path';
 import bcrypt from 'bcryptjs';
-import { col, cursorPaginate, findById, insert, update, remove, getSettings, setSettings, slugify, getPool } from '../lib/db.js';
+import { col, cursorPaginate, findById, insert, update, remove, getSettings, setSettings, slugify, getPool, uid } from '../lib/db.js';
 import { requireAdmin, signToken, publicUser, revokeRequestToken } from '../lib/auth.js';
 import { getPermissionsForRole, normalizeRole, requirePermission } from '../lib/infra/rbac.js';
-import { adjustStock } from '../lib/stock.js';
+import { adjustStock, variantName } from '../lib/stock.js';
+import { cleanVariants, ownStock, PRODUCT_STATUSES, STOCK_STATUSES, statusOf, TAX_STATUSES, VISIBILITIES } from '../lib/variants.js';
+import { autoSeo } from '../lib/productSeo.js';
+import { unitPrice } from '../lib/pricing.js';
 import { rateLimit } from '../lib/rateLimit.js';
 import { notifyCustomer } from '../lib/notify.js';
 import plus from './adminPlus.js';
 import content from './adminContent.js';
 import shipping from './adminShipping.js';
 import { cancelShipmentLater } from '../lib/shipments.js';
+import { returnWalletMoney, walletView } from '../lib/wallet.js';
+import { readFirebaseConfig } from '../lib/firebasePhone.js';
 import { resetShiprocketSession } from '../lib/shiprocket.js';
 import { upload, UPLOAD_DIR } from './uploads.js';
 import { convertFileToWebp, isRasterImageExt, saveBufferAsWebp } from '../lib/imageWebp.js';
@@ -19,7 +24,6 @@ import { cloudinaryConfigured, listCloudinaryResources, uploadBufferToCloudinary
 import { ORDER_STATUSES, restoreStock } from './orders.js';
 import { QUOTE_STATUSES } from './quotes.js';
 import { ratingFor } from './catalog.js';
-import { createWaRouter } from './wa.js';
 import { cacheDelPrefix, enqueueJob } from '../lib/infra/redisClient.js';
 import { getSeoContent } from '../lib/seoContentSeed.js';
 import { assertOrderTransition } from '../lib/orderStateMachine.js';
@@ -58,7 +62,7 @@ const WRITE_ROLES = [
   [/^\/me\/password$/, [...ALL_STAFF, 'viewer']],
   [/^\/(orders|shipping)(\/|$)/, ALL_STAFF],
   [/^\/quotes(\/|$)/, ['sales', 'production']],
-  [/^\/(carts|wa|campaigns|leads|activities|customers|resellers)(\/|$)/, ['sales']],
+  [/^\/(carts|campaigns|leads|activities|customers|resellers)(\/|$)/, ['sales']],
   [/^\/products(\/|$)/, ['sales', 'production']],
   [/^\/categories(\/|$)/, ['production']],
   [/^\/inventory(\/|$)/, ['production', 'dispatch']],
@@ -127,7 +131,8 @@ r.get('/stats', (_req, res) => {
   const productRevenue = {};
   for (const o of live) for (const i of o.items) productRevenue[i.name] = (productRevenue[i.name] || 0) + i.total;
   const topProducts = Object.entries(productRevenue).sort((a, b) => b[1] - a[1]).slice(0, 5).map(([name, revenue]) => ({ name, revenue }));
-  const lowStock = col('products').filter((p) => p.trackStock && p.stock <= (p.lowStock || 0)).map((p) => ({ id: p.id, name: p.name, stock: p.stock, lowStock: p.lowStock }));
+  const lowStock = col('products').filter((p) => p.trackStock && p.stock <= (p.lowStock || 0)).map((p) => ({ id: p.id, name: p.name, stock: p.stock, lowStock: p.lowStock }))
+    .concat(col('products').flatMap((p) => (p.variants || []).filter((v) => v.active !== false && ownStock(v) && Number(v.stock) <= (p.lowStock || 0)).map((v) => ({ id: p.id, name: variantName(p, v), stock: Number(v.stock), lowStock: p.lowStock || 0 }))));
   const now = Date.now();
   const dueTasks = col('activities').filter((a) => a.type === 'task' && !a.done && a.dueAt && new Date(a.dueAt).getTime() <= now + 864e5).length;
   const users = col('users');
@@ -142,6 +147,7 @@ r.get('/stats', (_req, res) => {
     resellers: users.filter((u) => u.accountType === 'reseller').length,
     openQuotes: col('quotes').filter((q) => ['new', 'in-review'].includes(q.status)).length,
     newLeads: col('leads').filter((l) => l.stage === 'new').length,
+    newEnquiries: col('leads').filter((l) => isEnquiry(l) && l.stage === 'new').length,
     pendingReviews: col('reviews').filter((x) => x.status === 'pending').length,
     abandonedCarts: col('carts').filter((c) => !c.orderId && c.items?.length && Date.now() - new Date(c.updatedAt || c.createdAt).getTime() > (Number(getSettings().abandonedAfterMinutes) || 60) * 60e3).length,
     unpaidDue: Math.round(live.reduce((a, o) => a + (o.amountDue || 0), 0)),
@@ -160,31 +166,40 @@ r.get('/stats', (_req, res) => {
 const tierList = (list) => list.map((t) => ({ min: Math.max(1, Number(t.min) || 1), price: Math.max(0, Number(t.price) || 0) })).sort((a, c) => a.min - c.min);
 const productFields = (b) => {
   const out = {};
-  for (const k of ['name', 'slug', 'categoryId', 'art', 'tint', 'short', 'description', 'turnaround', 'badge', 'unitLabel', 'sku', 'metaTitle', 'metaDescription', 'hsn', 'vendor', 'barcode', 'brand', 'sizeGuideId', 'videoUrl', 'personalisationNote']) if (k in b) out[k] = str(b[k], 3000);
-  for (const k of ['relatedIds', 'fbtIds']) if (Array.isArray(b[k])) out[k] = b[k].map((x) => str(x, 60)).filter(Boolean).slice(0, 12);
+  for (const k of ['name', 'slug', 'categoryId', 'art', 'tint', 'short', 'description', 'turnaround', 'badge', 'unitLabel', 'sku', 'metaTitle', 'metaDescription', 'hsn', 'vendor', 'barcode', 'brand', 'sizeGuideId', 'videoUrl', 'personalisationNote', 'purchaseNote', 'focusKeyword', 'seoKeywords', 'ogImage', 'shippingClass']) if (k in b) out[k] = str(b[k], 3000);
+  for (const k of ['relatedIds', 'fbtIds', 'crossSellIds']) if (Array.isArray(b[k])) out[k] = b[k].map((x) => str(x, 60)).filter(Boolean).slice(0, 12);
   if (Array.isArray(b.specs)) out.specs = b.specs.filter((x) => x && str(x.label) && str(x.value)).slice(0, 30).map((x) => ({ label: str(x.label, 60), value: str(x.value, 200) }));
   if (Array.isArray(b.customFields)) {
     // Dropdown choices may carry their own price: "Yes | 50, No".
     const choiceList = (f) => (Array.isArray(f.options) ? f.options : String(f.options || '').split(','))
       .map((o) => { const [lbl, pr] = String(o).split('|'); return { label: str(lbl, 60), add: Math.max(0, Number(pr) || 0) }; })
-      .filter((o) => o.label).slice(0, 30);
-    out.customFields = b.customFields.filter((f) => f && str(f.label)).slice(0, 10).map((f, i) => ({
+      .filter((o) => o.label).slice(0, 80);
+    out.customFields = b.customFields.filter((f) => f && str(f.label)).slice(0, 20).map((f, i) => ({
       prices: Object.fromEntries(choiceList(f).filter((o) => o.add > 0).map((o) => [o.label, o.add])),
       key: slugify(f.key || f.label) || `field-${i + 1}`,
       label: str(f.label, 80),
-      type: ['text', 'textarea', 'select', 'date', 'number'].includes(f.type) ? f.type : 'text',
+      type: ['text', 'textarea', 'select', 'date', 'number', 'file'].includes(f.type) ? f.type : 'text',
       required: !!f.required,
       placeholder: str(f.placeholder, 120),
       maxLength: Math.min(1000, Math.max(0, Math.floor(Number(f.maxLength) || 0))),
       options: choiceList(f).map((o) => o.label),
       add: Math.max(0, Number(f.add) || 0),
+      ...(f.type === 'file' ? { count: Math.min(100, Math.max(1, Math.floor(Number(f.count) || 1))) } : {}),
       ...(f.type === 'select' && choiceList(f).some((o) => o.label === str(f.default, 60)) ? { default: str(f.default, 60) } : {}),
     }));
   }
-  for (const k of ['active', 'featured', 'corporate', 'trackStock', 'blankEnabled', 'taxInclusive']) if (k in b) out[k] = !!b[k];
-  for (const k of ['lowStock', 'costPrice', 'weight', 'mrp']) if (k in b) out[k] = Math.max(0, Number(b[k]) || 0);
+  for (const k of ['active', 'featured', 'corporate', 'trackStock', 'blankEnabled', 'taxInclusive', 'soldIndividually', 'reviewsEnabled', 'noindex']) if (k in b) out[k] = !!b[k];
+  for (const k of ['lowStock', 'costPrice', 'weight', 'mrp', 'length', 'width', 'height']) if (k in b) out[k] = Math.max(0, Number(b[k]) || 0);
+  // "Published" and "live" are the same thing, so the two can never disagree.
+  if (PRODUCT_STATUSES.includes(b.status)) { out.status = b.status; out.active = b.status === 'published'; }
+  for (const [k, allowed] of [['visibility', VISIBILITIES], ['stockStatus', STOCK_STATUSES], ['taxStatus', TAX_STATUSES]]) if (allowed.includes(b[k])) out[k] = b[k];
+  if ('menuOrder' in b) out.menuOrder = Math.trunc(Number(b.menuOrder) || 0);
+  if (Array.isArray(b.categoryIds)) out.categoryIds = [...new Set(b.categoryIds.map((x) => str(x, 60)))].filter((id) => id && id !== (b.categoryId || '')).slice(0, 15);
+  if (Array.isArray(b.faqs)) out.faqs = b.faqs.filter((x) => x && str(x.q) && str(x.a)).slice(0, 12).map((x) => ({ q: str(x.q, 200), a: str(x.a, 1000) }));
+  if (b.imageAltText && typeof b.imageAltText === 'object') out.imageAltText = Object.fromEntries(Object.entries(b.imageAltText).slice(0, 60).map(([k, v]) => [str(k, 500), str(v, 160)]).filter(([k, v]) => k && v));
   if ('gstRate' in b) out.gstRate = b.gstRate === '' || b.gstRate == null ? null : Math.max(0, Number(b.gstRate) || 0);
   if (Array.isArray(b.blankTiers)) out.blankTiers = tierList(b.blankTiers.filter((t) => t.price !== '' && t.price != null));
+  if ('reelUrl' in b) out.reelUrl = /^https:\/\/(www\.)?instagram\.com\//i.test(str(b.reelUrl)) ? str(b.reelUrl, 300) : '';
   if (Array.isArray(b.tags)) out.tags = b.tags.map((x) => str(x, 30)).filter(Boolean);
   if (Array.isArray(b.images)) out.images = b.images.filter(Boolean);
   if (Array.isArray(b.highlights)) out.highlights = b.highlights.map((x) => str(x)).filter(Boolean);
@@ -195,6 +210,8 @@ const productFields = (b) => {
     out.options = b.options.filter((o) => o.name && o.values?.length).map((o) => ({
       name: str(o.name, 60),
       printOnly: !!o.printOnly,
+      ...(o.variation ? { variation: true } : {}),
+      ...(o.showInInfo ? { showInInfo: true } : {}),
       values: o.values.filter((v) => v.label).map((v) => ({ label: str(v.label, 80), add: Number(v.add) || 0, ...(v.hex ? { hex: str(v.hex, 9) } : {}) })),
     }));
   }
@@ -202,14 +219,38 @@ const productFields = (b) => {
   return out;
 };
 
-r.get('/products', (_req, res) => res.json(col('products').map((p) => ({ ...p, ...ratingFor(p.id) }))));
+// Rules that need the whole product: variations against its options, one-per-order against the smallest quantity.
+function finishProduct(f, body, old = {}) {
+  const options = f.options || old.options || [];
+  if (Array.isArray(body.variants)) f.variants = cleanVariants(body.variants, options, old.variants || [], uid);
+  else if (f.options && old.variants?.length) f.variants = cleanVariants(old.variants, options, old.variants, uid);
+  const one = f.soldIndividually ?? old.soldIndividually;
+  const tiers = f.tiers || old.tiers || [];
+  if (one && tiers.length && Math.min(...tiers.map((t) => t.min)) > 1) return '“Limit purchases to 1” needs a price for quantity 1. Change the first “From qty” to 1.';
+  return '';
+}
+
+r.get('/products', (_req, res) => res.json(col('products').map((p) => ({ ...p, status: statusOf(p), ...ratingFor(p.id) }))));
+// The automatic search text for a product as it stands in the form, saved or not.
+r.post('/products/seo-preview', (req, res) => {
+  const f = productFields(req.body);
+  if (Array.isArray(req.body.variants)) f.variants = cleanVariants(req.body.variants, f.options || [], [], uid);
+  const tiers = f.tiers || [];
+  res.json(autoSeo(f, {
+    category: findById('categories', f.categoryId)?.name || '',
+    from: tiers.length ? unitPrice(f, tiers.at(-1).min) : 0,
+    minQty: tiers[0]?.min || 1,
+  }));
+});
 r.get('/products/:id', (req, res) => {
   const p = findById('products', req.params.id);
-  p ? res.json(p) : res.status(404).json({ error: 'Not found' });
+  p ? res.json({ ...p, status: statusOf(p) }) : res.status(404).json({ error: 'Not found' });
 });
 r.post('/products', (req, res) => {
   const f = productFields(req.body);
   if (!f.name || !f.categoryId || !f.tiers?.length) return res.status(400).json({ error: 'Name, category and at least one price tier are required.' });
+  const problem = finishProduct(f, req.body);
+  if (problem) return res.status(400).json({ error: problem });
   f.slug = slugify(f.slug || f.name);
   if (col('products').some((p) => p.slug === f.slug)) f.slug += '-' + Date.now().toString(36).slice(-4);
   const p = insert('products', { art: 'card', tint: '#EDE7DD', images: [], highlights: [], options: [], sizes: [], active: true, trackStock: false, stock: 0, lowStock: 0, ...f, sku: f.sku || `KP-${String(col('products').length + 1).padStart(3, '0')}` });
@@ -221,6 +262,8 @@ r.put('/products/:id', (req, res) => {
   const f = productFields(req.body);
   if (f.slug !== undefined) f.slug = slugify(f.slug || f.name);
   if (f.slug && col('products').some((p) => p.slug === f.slug && p.id !== req.params.id)) return res.status(400).json({ error: 'Another product already uses this URL slug.' });
+  const problem = finishProduct(f, req.body, findById('products', req.params.id) || {});
+  if (problem) return res.status(400).json({ error: problem });
   const p = update('products', req.params.id, f);
   p ? res.json(p) : res.status(404).json({ error: 'Not found' });
 });
@@ -321,7 +364,7 @@ r.get('/orders/:id', (req, res) => {
   const o = findById('orders', req.params.id);
   o ? res.json(o) : res.status(404).json({ error: 'Not found' });
 });
-r.patch('/orders/:id', (req, res) => {
+r.patch('/orders/:id', async (req, res) => {
   const o = findById('orders', req.params.id);
   if (!o) return res.status(404).json({ error: 'Not found' });
   const patch = {};
@@ -341,7 +384,8 @@ r.patch('/orders/:id', (req, res) => {
   if (patch.status === 'cancelled') cancelShipmentLater(out);
   if (patch.status === 'confirmed' && !out.shiprocketOrderId) enqueueJob('shiprocket_create', { orderId: out.id });
   if (patch.status || (patch.proofUrl && patch.proofUrl !== o.proofUrl)) notifyCustomer(out, patch.proofUrl && !patch.status ? 'proof' : patch.status);
-  res.json(out);
+  if (patch.status === 'cancelled') await returnWalletMoney(out.id).catch((e) => console.error('Wallet part will be returned by the sweep:', e.message));
+  res.json(findById('orders', out.id));
 });
 
 // ---------- Quotes ----------
@@ -392,6 +436,7 @@ r.get('/customers/:id', (req, res) => {
     orders: col('orders').filter((o) => o.userId === u.id || o.address.email === u.email),
     quotes: col('quotes').filter((q) => q.userId === u.id || q.email === u.email),
     activities: col('activities').filter((a) => a.entityType === 'customer' && a.entityId === u.id),
+    wallet: walletView(u.id),
   });
 });
 r.patch('/customers/:id', (req, res) => {
@@ -440,8 +485,11 @@ r.post('/resellers', (req, res) => {
 });
 
 // ---------- CRM: leads & activities ----------
+// Sent from a form on the website. Older ones carry no mark, only the form's name.
+const FORMS = ['Contact form', 'Reseller application', 'Product inquiry', 'Dropshipping request', 'Callback request'];
+const isEnquiry = (l) => l.enquiry === true || FORMS.includes(l.source);
 export const LEAD_STAGES = ['new', 'contacted', 'qualified', 'proposal', 'won', 'lost'];
-r.get('/leads', (_req, res) => res.json(col('leads')));
+r.get('/leads', (_req, res) => res.json(col('leads').map((l) => (isEnquiry(l) ? { ...l, enquiry: true } : l))));
 r.get('/leads/:id', (req, res) => {
   const l = findById('leads', req.params.id);
   if (!l) return res.status(404).json({ error: 'Not found' });
@@ -554,7 +602,7 @@ r.get('/settings', (_req, res) => {
   res.json({ ...safeSettings(s), seoGuides: seoContent.guides, seoSolutions: seoContent.solutions });
 });
 r.put('/settings', managerOnly, async (req, res) => {
-  const text = ['logo', 'logoAlt', 'favicon', 'storeName', 'tagline', 'phone', 'whatsapp', 'email', 'address', 'announcement', 'announcementCode', 'announcementHref', 'announcementBg', 'announcementColor', 'announcementMarquee', 'offerPopupBadge', 'offerPopupTitle', 'offerPopupSubtitle', 'offerPopupCode', 'offerPopupCtaLabel', 'offerPopupCtaHref', 'offerPopupImage', 'offerPopupImageAlt', 'offerPopupExpiresAt', 'instagram', 'facebook', 'linkedin', 'gstin', 'invoicePrefix', 'defaultHsn', 'bankDetails', 'upiId', 'returnPolicy', 'storeState', 'legalName', 'grievanceName', 'grievanceEmail', 'grievancePhone', 'policyUpdated', 'maintenanceMessage', 'youtube', 'twitter', 'pinterest', 'gaId', 'gtmId', 'metaPixelId', 'metaCapiToken', 'phonepeClientId', 'phonepeClientSecret', 'phonepeClientVersion', 'phonepeWebhookUser', 'phonepeWebhookPassword', 'razorpayKeyId', 'razorpayKeySecret', 'razorpayWebhookSecret', 'shiprocketEmail', 'shiprocketPassword', 'shiprocketPickup', 'shiprocketPickupPincode', 'shiprocketWebhookSecret', 'cloudinaryCloudName', 'cloudinaryApiKey', 'cloudinaryApiSecret', 'smtpHost', 'smtpUser', 'smtpPass', 'smtpFrom', 'googleVerification', 'bingVerification', 'brandColor', 'accentColor', 'headerCtaLabel', 'headerCtaHref', 'footerAbout', 'copyrightText', 'whatsappButtonText'];
+  const text = ['logo', 'logoAlt', 'favicon', 'storeName', 'tagline', 'phone', 'whatsapp', 'email', 'address', 'announcement', 'announcementCode', 'announcementHref', 'announcementBg', 'announcementColor', 'announcementMarquee', 'offerPopupBadge', 'offerPopupTitle', 'offerPopupSubtitle', 'offerPopupCode', 'offerPopupCtaLabel', 'offerPopupCtaHref', 'offerPopupImage', 'offerPopupImageAlt', 'offerPopupExpiresAt', 'instagram', 'facebook', 'linkedin', 'gstin', 'invoicePrefix', 'defaultHsn', 'bankDetails', 'upiId', 'returnPolicy', 'storeState', 'legalName', 'grievanceName', 'grievanceEmail', 'grievancePhone', 'policyUpdated', 'maintenanceMessage', 'youtube', 'twitter', 'pinterest', 'gaId', 'gtmId', 'metaPixelId', 'metaCapiToken', 'phonepeClientId', 'phonepeClientSecret', 'phonepeClientVersion', 'phonepeWebhookUser', 'phonepeWebhookPassword', 'razorpayKeyId', 'razorpayKeySecret', 'razorpayWebhookSecret', 'shiprocketEmail', 'shiprocketPassword', 'shiprocketPickup', 'shiprocketPickupPincode', 'shiprocketWebhookSecret', 'cloudinaryCloudName', 'cloudinaryApiKey', 'cloudinaryApiSecret', 'smtpHost', 'smtpUser', 'smtpPass', 'smtpFrom', 'googleVerification', 'bingVerification', 'brandColor', 'accentColor', 'headerCtaLabel', 'headerCtaHref', 'footerAbout', 'copyrightText', 'whatsappButtonText', 'deliveryMetro', 'deliveryOther'];
   const numeric = ['gstRate', 'freeShippingAbove', 'shippingFee', 'businessDiscount', 'resellerDiscount', 'bulkQuoteMin', 'codFee', 'codMaxOrder', 'codAdvancePct', 'prepaidDiscountPct', 'unpaidCancelMinutes', 'abandonedAfterMinutes', 'offerPopupDelayMs', 'announcementSpeedSec', 'smtpPort', 'shiprocketDefaultWeight', 'shiprocketDefaultLength', 'shiprocketDefaultBreadth', 'shiprocketDefaultHeight'];
   const patch = {};
   for (const k of text) if (k in req.body) patch[k] = str(req.body[k], 500);
@@ -565,8 +613,15 @@ r.put('/settings', managerOnly, async (req, res) => {
   }
   if ('phonepeEnv' in req.body) patch.phonepeEnv = req.body.phonepeEnv === 'UAT' ? 'UAT' : 'PROD';
   for (const k of numeric) if (k in req.body) patch[k] = Number(req.body[k]) || 0;
-  for (const k of ['autoApproveReviews', 'codEnabled', 'payAfterProof', 'notifyCustomers', 'retailEnabled', 'businessEnabled', 'resellerEnabled', 'wholesaleEnabled', 'bulkQuotesEnabled', 'reviewsEnabled', 'couponsEnabled', 'maintenanceMode', 'announcementEnabled', 'offerPopupEnabled', 'whatsappButton', 'blogEnabled', 'wishlistEnabled', 'sizeGuidesEnabled', 'shiprocketAutoCreate', 'razorpayEnabled']) if (k in req.body) patch[k] = !!req.body[k];
+  for (const k of ['autoApproveReviews', 'codEnabled', 'payAfterProof', 'notifyCustomers', 'retailEnabled', 'businessEnabled', 'resellerEnabled', 'wholesaleEnabled', 'bulkQuotesEnabled', 'reviewsEnabled', 'couponsEnabled', 'maintenanceMode', 'announcementEnabled', 'offerPopupEnabled', 'whatsappButton', 'blogEnabled', 'wishlistEnabled', 'sizeGuidesEnabled', 'shiprocketAutoCreate', 'razorpayEnabled', 'dropshippingEnabled']) if (k in req.body) patch[k] = !!req.body[k];
   if ('customCss' in req.body) patch.customCss = String(req.body.customCss || '').replace(/<\/?style[^>]*>/gi, '').slice(0, 20000);
+  if (Array.isArray(req.body.catalogues)) patch.catalogues = req.body.catalogues.filter((x) => x && str(x.title) && /^(https?:\/\/|\/)/i.test(str(x.url))).slice(0, 40).map((x) => ({ title: str(x.title, 100), url: str(x.url, 500) }));
+  if ('firebaseWebConfig' in req.body) {
+    const raw = String(req.body.firebaseWebConfig || '').slice(0, 3000).trim();
+    const cfg = readFirebaseConfig(raw);
+    if (raw && !cfg) return res.status(400).json({ error: 'That is not a Firebase web config. Copy the whole block that has apiKey and projectId.' });
+    patch.firebaseWebConfig = cfg ? JSON.stringify(cfg) : '';
+  }
   // Menus: header links and footer link columns.
   const link = (x) => ({ label: str(x.label, 60), href: str(x.href, 240), ...(x.newTab ? { newTab: true } : {}) });
   if (Array.isArray(req.body.headerLinks)) patch.headerLinks = req.body.headerLinks.filter((x) => x && str(x.label) && str(x.href)).slice(0, 12).map(link);
@@ -581,6 +636,15 @@ r.put('/settings', managerOnly, async (req, res) => {
       name: str(z.name, 60), states: (Array.isArray(z.states) ? z.states : String(z.states || '').split(',')).map((x) => str(x, 40)).filter(Boolean),
       fee: Math.max(0, Number(z.fee) || 0), freeAbove: Math.max(0, Number(z.freeAbove) || 0), days: str(z.days, 30),
     }));
+  }
+  if (Array.isArray(req.body.shippingClasses)) {
+    const ids = new Set();
+    patch.shippingClasses = req.body.shippingClasses.filter((c) => c && str(c.name)).slice(0, 20).map((c) => {
+      let id = str(c.id, 60) || slugify(str(c.name, 60)) || uid();
+      while (ids.has(id)) id += '-2';
+      ids.add(id);
+      return { id, name: str(c.name, 60), free: !!c.free, fee: c.free ? 0 : Math.max(0, Number(c.fee) || 0) };
+    });
   }
   if (Array.isArray(req.body.heroWords)) patch.heroWords = req.body.heroWords.map((w) => str(w, 40)).filter(Boolean).slice(0, 10);
   if (Array.isArray(req.body.stats)) patch.stats = req.body.stats.filter((s) => s.value && s.label).slice(0, 4).map((s) => ({ value: str(s.value, 20), label: str(s.label, 60) }));
@@ -853,7 +917,6 @@ r.post('/import-image', async (req, res) => {
 });
 
 r.use(shipping);
-r.use('/wa', createWaRouter());
 r.use(plus);
 r.use(content);
 

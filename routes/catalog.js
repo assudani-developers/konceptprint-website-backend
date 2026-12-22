@@ -6,9 +6,12 @@ import { Router } from 'express';
 import { col, cursorPaginate, getSettings, insert, findById, update } from '../lib/db.js';
 import { optionalUser, requireUser } from '../lib/auth.js';
 import { unitPrice, priceView, round2 } from '../lib/pricing.js';
-import { findCoupon, checkCoupon, priceLines } from '../lib/commerce.js';
+import { findCoupon, checkCoupon, classShipping, priceLines } from '../lib/commerce.js';
+import { available, backorder, inSearch, inShop, inStock } from '../lib/variants.js';
+import { productSeo } from '../lib/productSeo.js';
 import { rateLimit } from '../lib/rateLimit.js';
 import { sendMail } from '../lib/mailer.js';
+import { storeUrl } from '../lib/storeUrl.js';
 import { renderNotificationEmail } from '../lib/emailTemplates.js';
 import { getOrLoadWithStampedeGuard } from '../lib/infra/redisClient.js';
 import { getSeoContent } from '../lib/seoContentSeed.js';
@@ -36,6 +39,8 @@ export function categoryTree(id) {
   }
   return ids;
 }
+
+const inCategories = (p, ids) => ids.has(p.categoryId) || (p.categoryIds || []).some((id) => ids.has(id));
 
 export function buildRatingMap() {
   const map = new Map();
@@ -67,7 +72,9 @@ export const withMeta = (p, user, ctx = {}) => {
   const priced = { ...p, ...view };
   const sorted = [...view.tiers].sort((a, b) => a.min - b.min);
   // Purchase cost, stock thresholds and import bookkeeping stay private.
-  const { resellerTiers, costPrice, lowStock, source, sourceId, imageAlts, ...pub } = priced;
+  const {
+    resellerTiers, costPrice, lowStock, source, sourceId, imageAlts, imageAltText, focusKeyword, seoKeywords, ogImage, noindex, status, variants, vendor, ...pub
+  } = priced;
   const blankSorted = [...(view.blankTiers || [])].sort((a, b) => a.min - a.min);
   const cat = ctx.catById ? ctx.catById.get(p.categoryId) : col('categories').find((c) => c.id === p.categoryId);
   if (isDummyLatin(pub.short)) pub.short = `Custom printed ${cat?.name ? cat.name.toLowerCase() : 'merchandise'} with pre-press proof & pan-India delivery.`;
@@ -76,16 +83,27 @@ export const withMeta = (p, user, ctx = {}) => {
   const blank = sortedBlank.length
     ? { blankMinQty: sortedBlank[0].min, blankFrom: unitPrice(priced, sortedBlank.at(-1).min, {}, 'blank'), blankStartingAt: unitPrice(priced, sortedBlank[0].min, {}, 'blank') }
     : {};
+  const minQty = sorted[0]?.min || 1;
+  // "From" prices look at every variation that can be bought.
+  const picks = [{}, ...(p.variants || []).filter((v) => v.active !== false && v.price > 0).map((v) => v.match)];
+  const lowest = (at) => Math.min(...picks.map((sel) => unitPrice(priced, at, sel)));
+  const lowestUnit = lowest(sorted.at(-1)?.min || 1);
+  const ship = classShipping([p], settings);
+  const reviewsOn = p.reviewsEnabled !== false;
   return {
     ...pub,
-    ...ratingFor(p.id, ctx.ratingsMap),
+    ...(p.variants?.length ? { variants: p.variants.map(({ id, match, price, sku, image, active, ...v }) => ({ id, match, price, sku, image, active, stock: available(p, { ...v, active }) })) } : {}),
+    ...(reviewsOn ? ratingFor(p.id, ctx.ratingsMap) : { rating: 0, reviews: 0 }),
+    seo: productSeo(p, { category: cat?.name || '', from: lowestUnit, minQty }),
+    ...(ship.extra ? { shippingExtra: ship.extra } : {}),
+    ...(ship.allFree ? { shippingFree: true } : {}),
     category: cat ? { id: cat.id, slug: cat.slug, name: cat.name } : null,
-    startingAt: unitPrice(priced, sorted[0]?.min || 1),
-    lowestUnit: unitPrice(priced, sorted.at(-1)?.min || 1),
+    startingAt: lowest(minQty),
+    lowestUnit,
     retailLowestUnit: view.retailTiers ? unitPrice(p, [...p.tiers].sort((a, b) => b.min - a.min)[0]?.min || 1) : undefined,
-    minQty: sorted[0]?.min || 1,
-    inStock: !p.trackStock || p.stock >= (sorted[0]?.min || 1),
-    stock: p.trackStock ? p.stock : null,
+    minQty,
+    inStock: inStock(p, minQty),
+    stock: p.stockStatus === 'outofstock' ? 0 : p.trackStock && !backorder(p) ? p.stock : null,
     blankEnabled: settings.wholesaleEnabled !== false && !!sortedBlank.length,
     ...blank,
   };
@@ -95,16 +113,18 @@ export const toCardProduct = (p) => {
   const {
     description, customFields, specs, highlights, relatedIds, fbtIds, retailTiers, quantities,
     metaTitle, metaDescription, videoUrl, personalisationNote, options, sizes, tags, hsn, vendor, barcode, weight,
-    sizeGuideId, brand, ...rest
+    sizeGuideId, brand, variants, seo, faqs, crossSellIds, categoryIds, purchaseNote, length, width, height, ...rest
   } = p;
-  return { ...rest, images: (p.images || []).slice(0, 2) };
+  // A card cannot ask for a name or a photo, so its button opens the product page instead.
+  const ask = variants?.length > 0 || (customFields || []).some((f) => f.required && !f.default);
+  return { ...rest, images: (p.images || []).slice(0, 2), ...(ask ? { needsOptions: true } : {}) };
 };
 
 r.get('/settings', async (req, res) => {
   setCdnCacheHeader(req, res, 30, 120);
   const out = await getOrLoadWithStampedeGuard('api:settings', 60, () => {
     const s = getSettings();
-    const keys = ['logo', 'logoAlt', 'favicon', 'storeName', 'tagline', 'phone', 'whatsapp', 'email', 'address', 'gstRate', 'freeShippingAbove', 'shippingFee', 'businessDiscount', 'resellerDiscount', 'bulkQuoteMin', 'retailEnabled', 'businessEnabled', 'resellerEnabled', 'wholesaleEnabled', 'bulkQuotesEnabled', 'reviewsEnabled', 'couponsEnabled', 'maintenanceMode', 'maintenanceMessage', 'announcementEnabled', 'announcement', 'announcementCode', 'announcementHref', 'announcementBg', 'announcementColor', 'announcementMarquee', 'announcementSpeedSec', 'offerPopupEnabled', 'offerPopupBadge', 'offerPopupTitle', 'offerPopupSubtitle', 'offerPopupCode', 'offerPopupCtaLabel', 'offerPopupCtaHref', 'offerPopupImage', 'offerPopupImageAlt', 'offerPopupExpiresAt', 'offerPopupDelayMs', 'offers', 'seo', 'instagram', 'facebook', 'linkedin', 'gstin', 'heroWords', 'stats', 'testimonials', 'upiId', 'bankDetails', 'storeState', 'codEnabled', 'codFee', 'codMaxOrder', 'shippingZones', 'prepaidDiscountPct', 'home', 'legalName', 'grievanceName', 'grievanceEmail', 'grievancePhone', 'policyUpdated', 'youtube', 'twitter', 'pinterest', 'gaId', 'gtmId', 'metaPixelId', 'googleVerification', 'bingVerification', 'brandColor', 'accentColor', 'customCss', 'headerLinks', 'footerColumns', 'headerCtaLabel', 'headerCtaHref', 'footerAbout', 'copyrightText', 'whatsappButton', 'whatsappButtonText', 'blogEnabled', 'wishlistEnabled', 'sizeGuidesEnabled'];
+    const keys = ['logo', 'logoAlt', 'favicon', 'storeName', 'tagline', 'phone', 'whatsapp', 'email', 'address', 'gstRate', 'freeShippingAbove', 'shippingFee', 'businessDiscount', 'resellerDiscount', 'bulkQuoteMin', 'retailEnabled', 'businessEnabled', 'resellerEnabled', 'wholesaleEnabled', 'bulkQuotesEnabled', 'reviewsEnabled', 'couponsEnabled', 'maintenanceMode', 'maintenanceMessage', 'announcementEnabled', 'announcement', 'announcementCode', 'announcementHref', 'announcementBg', 'announcementColor', 'announcementMarquee', 'announcementSpeedSec', 'offerPopupEnabled', 'offerPopupBadge', 'offerPopupTitle', 'offerPopupSubtitle', 'offerPopupCode', 'offerPopupCtaLabel', 'offerPopupCtaHref', 'offerPopupImage', 'offerPopupImageAlt', 'offerPopupExpiresAt', 'offerPopupDelayMs', 'offers', 'seo', 'instagram', 'facebook', 'linkedin', 'gstin', 'heroWords', 'stats', 'testimonials', 'upiId', 'bankDetails', 'storeState', 'codEnabled', 'codFee', 'codMaxOrder', 'shippingZones', 'prepaidDiscountPct', 'home', 'legalName', 'grievanceName', 'grievanceEmail', 'grievancePhone', 'policyUpdated', 'youtube', 'twitter', 'pinterest', 'gaId', 'gtmId', 'metaPixelId', 'googleVerification', 'bingVerification', 'brandColor', 'accentColor', 'customCss', 'headerLinks', 'footerColumns', 'headerCtaLabel', 'headerCtaHref', 'footerAbout', 'copyrightText', 'whatsappButton', 'whatsappButtonText', 'blogEnabled', 'wishlistEnabled', 'sizeGuidesEnabled', 'catalogues', 'deliveryMetro', 'deliveryOther', 'dropshippingEnabled'];
     return Object.fromEntries(keys.map((k) => [k, s[k]]));
   });
   res.json(out);
@@ -119,9 +139,9 @@ r.get('/seo-content', async (req, res) => {
 r.get('/categories', async (req, res) => {
   setCdnCacheHeader(req, res, 30, 120);
   const out = await getOrLoadWithStampedeGuard('api:categories', 60, () => {
-    const products = col('products').filter((p) => p.active);
+    const products = col('products').filter(inShop);
     return col('categories').filter((c) => c.active).sort((a, b) => a.order - b.order)
-      .map((c) => { const ids = categoryTree(c.id); return { ...c, parentId: c.parentId || '', count: products.filter((p) => ids.has(p.categoryId)).length }; });
+      .map((c) => { const ids = categoryTree(c.id); return { ...c, parentId: c.parentId || '', count: products.filter((p) => inCategories(p, ids)).length }; });
   });
   res.json(out);
 });
@@ -137,11 +157,18 @@ r.get('/products', async (req, res) => {
     const ratingsMap = buildRatingMap();
     const ctx = { settings, catById, ratingsMap };
 
-    let list = col('products').filter((p) => p.active);
+    // Asked for by id (cart, wishlist): every live product. A search and the shop pages follow the product's visibility.
+    let list = col('products').filter(ids || req.query.crossFor ? (p) => p.active : q ? inSearch : inShop)
+      .sort((a, b) => (Number(a.menuOrder) || 0) - (Number(b.menuOrder) || 0));
+    if (req.query.crossFor) {
+      const from = new Set(String(req.query.crossFor).split(',').slice(0, 50));
+      const wanted = [...new Set(col('products').filter((p) => from.has(p.id)).flatMap((p) => p.crossSellIds || []))].filter((id) => !from.has(id));
+      list = wanted.map((id) => list.find((p) => p.id === id)).filter(Boolean);
+    }
     if (category) {
       const cat = cats.find((c) => c.slug === category || c.id === category);
       const idSet = cat ? categoryTree(cat.id) : new Set();
-      list = list.filter((p) => idSet.has(p.categoryId));
+      list = list.filter((p) => inCategories(p, idSet));
     }
     if (ids) {
       const set = new Set(String(ids).split(','));
@@ -153,7 +180,7 @@ r.get('/products', async (req, res) => {
     if (q) {
       const terms = String(q).toLowerCase().split(/\s+/).filter(Boolean);
       list = list.filter((p) => {
-        const hay = [p.name, p.short, p.description, p.sku, catById.get(p.categoryId)?.name].join(' ').toLowerCase();
+        const hay = [p.name, p.short, p.description, p.sku, (p.tags || []).join(' '), p.focusKeyword, ...(p.variants || []).map((v) => v.sku), catById.get(p.categoryId)?.name].join(' ').toLowerCase();
         return terms.every((t) => hay.includes(t) || hay.includes(t.replace(/s$/, '')));
       });
     }
@@ -195,12 +222,12 @@ r.get('/products/:slug', async (req, res) => {
     if (!p) return null;
     const pick = (ids) => (ids || []).map((id) => col('products').find((x) => x.id === id && x.active && x.id !== p.id)).filter(Boolean);
     const related = pick(p.relatedIds).slice(0, 4);
-    for (const x of col('products')) if (related.length < 4 && x.active && x.categoryId === p.categoryId && x.id !== p.id && !related.includes(x)) related.push(x);
-    const fill = related.length < 4 ? col('products').filter((x) => x.active && x.featured && x.id !== p.id && !related.includes(x)).slice(0, 4 - related.length) : [];
+    for (const x of col('products')) if (related.length < 4 && inShop(x) && x.categoryId === p.categoryId && x.id !== p.id && !related.includes(x)) related.push(x);
+    const fill = related.length < 4 ? col('products').filter((x) => inShop(x) && x.featured && x.id !== p.id && !related.includes(x)).slice(0, 4 - related.length) : [];
     const fbt = pick(p.fbtIds).slice(0, 4);
     const settings = getSettings();
     const guide = p.sizeGuideId && settings.sizeGuidesEnabled !== false ? col('sizeGuides').find((g) => g.id === p.sizeGuideId) : null;
-    const reviews = col('reviews').filter((x) => x.productId === p.id && x.status === 'approved').slice(0, 30)
+    const reviews = p.reviewsEnabled === false ? [] : col('reviews').filter((x) => x.productId === p.id && x.status === 'approved').slice(0, 30)
       .map(({ id, name, rating, title, text, verified, createdAt }) => ({ id, name, rating, title, text, verified, createdAt }));
     return { product: withMeta(p, req.user), related: [...related, ...fill].map((x) => withMeta(x, req.user)), fbt: fbt.map((x) => withMeta(x, req.user)), sizeGuide: guide || null, reviews };
   };
@@ -216,6 +243,7 @@ r.post('/products/:id/reviews', requireUser, rateLimit({ windowMs: 60 * 60e3, ma
   if (getSettings().reviewsEnabled === false) return res.status(403).json({ error: 'Customer reviews are currently disabled.' });
   const p = findById('products', req.params.id);
   if (!p) return res.status(404).json({ error: 'Product not found' });
+  if (p.reviewsEnabled === false) return res.status(403).json({ error: 'Reviews are switched off for this product.' });
   const rating = Math.round(Number(req.body.rating));
   const text = String(req.body.text || '').trim().slice(0, 1500);
   if (!(rating >= 1 && rating <= 5) || text.length < 5) return res.status(400).json({ error: 'Please add a star rating and a few words.' });
@@ -245,6 +273,7 @@ r.post('/reviews', rateLimit({ windowMs: 60 * 60e3, max: 12 }), (req, res) => {
   if (!name) return res.status(400).json({ error: 'Please add your name.' });
   if (!(rating >= 1 && rating <= 5) || text.length < 5) return res.status(400).json({ error: 'Please select a star rating and write a short review.' });
   const prod = req.body.productId ? findById('products', req.body.productId) : null;
+  if (prod?.reviewsEnabled === false) return res.status(403).json({ error: 'Reviews are switched off for this product.' });
   const verified = !!(req.user && col('orders').some((o) => (o.userId === req.user.id || o.address?.email === req.user.email) && o.status !== 'cancelled' && (!prod || o.items.some((i) => i.productId === prod.id))));
   const status = getSettings().autoApproveReviews ? 'approved' : 'pending';
   const review = insert('reviews', {
@@ -282,7 +311,7 @@ r.put('/carts/:id', rateLimit({ windowMs: 10 * 60e3, max: 120 }), (req, res) => 
   const items = (Array.isArray(req.body.items) ? req.body.items : []).slice(0, 50).map((i) => ({
     productId: String(i.productId || ''), qty: Math.max(1, Math.floor(Number(i.qty) || 1)), mode: i.mode === 'blank' ? 'blank' : 'print',
     selections: i.selections && typeof i.selections === 'object' ? i.selections : {}, sizes: i.sizes || null,
-    ...(i.custom && typeof i.custom === 'object' ? { custom: Object.fromEntries(Object.entries(i.custom).slice(0, 10).map(([k, v]) => [String(k).slice(0, 60), String(v ?? '').slice(0, 1000)])) } : {}),
+    ...(i.custom && typeof i.custom === 'object' ? { custom: Object.fromEntries(Object.entries(i.custom).slice(0, 20).map(([k, v]) => [String(k).slice(0, 60), String(v ?? '').slice(0, 14000)])) } : {}),
   }));
   const s = (v, n = 120) => String(v || '').trim().slice(0, n);
   const priced = items.length ? priceLines(items, req.user) : { lines: [] };
@@ -420,7 +449,7 @@ r.get('/policies', (req, res) => {
   setCdnCacheHeader(req, res, 60, 300);
   const s = getSettings();
   const seller = sellerCompliance(s);
-  const storeBase = (process.env.STORE_URL || 'https://konceptprint-website-frontend.vercel.app').replace(/\/$/, '');
+  const storeBase = storeUrl();
   const legal = col('pages')
     .filter((p) => p.published && p.group === 'legal')
     .sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
@@ -442,7 +471,7 @@ r.get('/policies/:slug', (req, res) => {
   if (!p) return res.status(404).json({ error: 'Policy not found' });
   const s = getSettings();
   const seller = sellerCompliance(s);
-  const storeBase = (process.env.STORE_URL || 'https://konceptprint-website-frontend.vercel.app').replace(/\/$/, '');
+  const storeBase = storeUrl();
   res.json({
     ...p,
     renderedBody: interpolatePolicyBody(p.body, s),
@@ -472,7 +501,9 @@ r.get('/shipping/estimate', rateLimit({ tier: 'quote', windowMs: 60e3, max: 120 
 
   const subtotal = Math.max(0, Number(req.query.subtotal) || 0);
   const freeShipping = subtotal >= (zone.freeAbove || 999);
-  const fee = freeShipping ? 0 : (zone.fee ?? 79);
+  const one = req.query.productId ? findById('products', String(req.query.productId)) : null;
+  const cls = classShipping(one ? [one] : [], s);
+  const fee = (freeShipping || cls.allFree ? 0 : (zone.fee ?? 79)) + cls.extra;
   const nums = String(zone.days || '3-6').match(/\d+/g)?.map(Number) || [3, 6];
   // Real courier answer when Shiprocket is connected; the zone table answers if it is slow or down.
   const live = shiprocketConfigured() ? await Promise.race([checkPincodeServiceability({ pincode: pin }), new Promise((ok) => { setTimeout(() => ok(null), 4000).unref(); })]).catch(() => null) : null;
@@ -489,7 +520,7 @@ r.get('/shipping/estimate', rateLimit({ tier: 'quote', windowMs: 60e3, max: 120 
     estimatedTo: addDaysFmt(nums[1] || nums[0] || 6),
     fee,
     freeAbove: zone.freeAbove || 999,
-    freeShipping,
+    freeShipping: fee === 0,
     codAvailable: s.codEnabled !== false && (s.codMaxOrder ? subtotal <= s.codMaxOrder : true),
   });
 });
@@ -499,7 +530,10 @@ const INQUIRY = {
   contact: { source: 'Contact form', tags: [] },
   reseller: { source: 'Reseller application', tags: ['reseller'] },
   product: { source: 'Product inquiry', tags: ['product'] },
+  dropshipping: { source: 'Dropshipping request', tags: ['dropshipping'] },
   callback: { source: 'Callback request', tags: ['callback'] },
+  bulk: { source: 'Bulk order enquiry', tags: ['bulk'] },
+  order: { source: 'Order help', tags: ['order-help'] },
 };
 r.post('/contact', rateLimit({ windowMs: 60 * 60e3, max: 10 }), (req, res) => {
   const s = (v, n = 300) => String(v || '').trim().slice(0, n);
@@ -512,12 +546,13 @@ r.post('/contact', rateLimit({ windowMs: 60 * 60e3, max: 10 }), (req, res) => {
   const lead = { name: s(b.name), email: s(b.email).toLowerCase(), phone: s(b.phone), company: s(b.company), message: s(b.message, 3000) };
   if (!lead.name || (!lead.email && !lead.phone)) return res.status(400).json({ error: 'Please add your name and a phone number or email.' });
   if (lead.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(lead.email)) return res.status(400).json({ error: 'That email address does not look right.' });
-  if (kind === 'contact' && !lead.message) return res.status(400).json({ error: 'Please add a short message.' });
+  const orderNumber = s(b.orderNumber, 30).toUpperCase();
+  if (['contact', 'bulk', 'order'].includes(kind) && !lead.message) return res.status(400).json({ error: 'Please add a short message.' });
   const product = kind === 'product' ? col('products').find((p) => p.id === b.productId) : null;
   const qty = Math.max(0, Math.floor(Number(b.qty) || 0));
   const subject = s(b.subject, 80);
-  const message = [subject && `Topic: ${subject}`, product && `Product: ${product.name}${qty ? ` × ${qty}` : ''}`, s(b.deadline, 40) && `Needed by: ${s(b.deadline, 40)}`, lead.message].filter(Boolean).join('\n');
-  insert('leads', { ...lead, message, city: s(b.city), source: INQUIRY[kind].source, stage: 'new', value: product && qty ? Math.round(unitPrice(product, qty) * qty) : 0, productId: product?.id || null, tags: INQUIRY[kind].tags });
+  const message = [orderNumber && `Order: ${orderNumber}`, subject && `Topic: ${subject}`, product && `Product: ${product.name}${qty ? ` × ${qty}` : ''}`, s(b.deadline, 40) && `Needed by: ${s(b.deadline, 40)}`, s(b.instagram, 200) && `Instagram: ${s(b.instagram, 200)}`, lead.message].filter(Boolean).join('\n');
+  insert('leads', { ...lead, message, enquiry: true, ...(orderNumber ? { orderNumber } : {}), city: s(b.city), source: INQUIRY[kind].source, stage: 'new', value: product && qty ? Math.round(unitPrice(product, qty) * qty) : 0, productId: product?.id || null, tags: INQUIRY[kind].tags });
   sendMail({
     to: getSettings().email,
     subject: `New ${INQUIRY[kind].source.toLowerCase()} from ${lead.name}`,

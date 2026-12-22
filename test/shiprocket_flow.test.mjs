@@ -93,7 +93,7 @@ test('admin ships an order through Shiprocket end to end', { skip }, async (t) =
   const owner = as(await login('owner'));
   const hook = (body, key = 'hook-token') => fetch(`${BASE}/api/shipping/courier-updates`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-api-key': key }, body: JSON.stringify(body) });
   const products = (await owner('GET', '/products')).body;
-  const product = products.find((p) => p.active && !p.trackStock && p.tiers?.length && !(p.customFields || []).some((f) => f.required));
+  const product = products.find((p) => p.active && !p.trackStock && p.tiers?.length && !(p.customFields || []).some((f) => f.required && !f.default));
   const newOrder = async (paymentMethod = 'cod') => {
     const r = await owner('POST', '/orders', {
       paymentMethod, items: [{ productId: product.id, qty: product.tiers[0].min, selections: {}, artwork: { type: 'later' } }],

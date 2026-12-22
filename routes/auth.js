@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import { Router } from 'express';
 import bcrypt from 'bcryptjs';
 import { col, insert, update, remove, findById, code, getSettings } from '../lib/db.js';
-import { signToken, requireUser, publicUser, revokeRequestToken } from '../lib/auth.js';
+import { emailProven, signToken, requireUser, publicUser, revokeRequestToken } from '../lib/auth.js';
 import { sendMail } from '../lib/mailer.js';
 import { renderOtpEmail } from '../lib/emailTemplates.js';
 import { rateLimit } from '../lib/rateLimit.js';
@@ -29,7 +29,7 @@ const normDeviceId = (raw) => {
   return s.length >= 8 ? s : '';
 };
 
-const reqDeviceId = (req) => normDeviceId(req.body?.deviceId || req.query?.deviceId || req.headers['x-device-id'] || '');
+export const reqDeviceId = (req) => normDeviceId(req.body?.deviceId || req.query?.deviceId || req.headers['x-device-id'] || '');
 
 const mergeUniqueBy = (lists, keyFn, max = 25) => {
   const map = new Map();
@@ -190,7 +190,7 @@ r.post('/email-otp/verify', otpLimiter, (req, res) => {
     if (!user) return res.status(404).json({ error: 'Account not found.' });
     if (user.active === false) return res.status(403).json({ error: 'This account is disabled.' });
     remove('resets', rec.id);
-    update('users', user.id, { lastLoginAt: new Date().toISOString(), emailVerified: true });
+    update('users', user.id, { lastLoginAt: new Date().toISOString(), ...emailProven(user, req) });
     const updated = mergeDeviceIntoUser(user.id, reqDeviceId(req), req.body?.deviceState) || findById('users', user.id);
     return res.json({ ok: true, token: signToken({ sub: updated.id, role: 'customer' }), user: publicUser(updated) });
   }
@@ -243,7 +243,7 @@ r.post('/email-otp/verify', otpLimiter, (req, res) => {
     const user = findLogin(email);
     if (!user) return res.status(404).json({ error: 'Account not found.' });
     remove('resets', rec.id);
-    const updated = update('users', user.id, { emailVerified: true, emailVerifiedAt: new Date().toISOString() });
+    const updated = update('users', user.id, { ...emailProven(user, req), emailVerifiedAt: new Date().toISOString() });
     return res.json({ ok: true, verified: true, user: publicUser(updated) });
   }
 
@@ -361,7 +361,7 @@ r.post('/reset', limiter, (req, res) => {
   if ((req.body.password || '').length < 6) {
     return res.status(400).json({ error: 'Password must be at least 6 characters.' });
   }
-  update('users', user.id, { passwordHash: bcrypt.hashSync(req.body.password, 10), emailVerified: true });
+  update('users', user.id, { passwordHash: bcrypt.hashSync(req.body.password, 10), ...emailProven(user, req) });
   remove('resets', rec.id);
   res.json({ token: signToken({ sub: user.id, role: 'customer' }), user: publicUser(findById('users', user.id)) });
 });
@@ -377,6 +377,8 @@ r.put('/me', requireUser, (req, res) => {
   const patch = {};
   for (const k of ['name', 'phone', 'company', 'gstin']) if (k in req.body) patch[k] = clean(req.body[k]);
   if (patch.gstin) patch.gstin = patch.gstin.toUpperCase();
+  // A new number has not been checked by OTP yet.
+  if ('phone' in patch && req.user.phoneVerified && patch.phone.replace(/\D/g, '').slice(-10) !== req.user.phoneVerified.slice(-10)) patch.phoneVerified = '';
   if (req.user.accountType !== 'reseller' && ['business', 'personal'].includes(req.body.accountType)) {
     if (req.body.accountType === 'business' && !(patch.company || req.user.company)) return res.status(400).json({ error: 'Add your company name first.' });
     patch.accountType = req.body.accountType;
@@ -523,10 +525,13 @@ r.post('/delete-account', requireUser, async (req, res) => {
     email: `deleted-${u.id}@deleted.invalid`,
     loginId: '',
     phone: '',
+    phoneVerified: '',
     company: '',
     gstin: '',
     addresses: [],
     wishlist: [],
+    wishLists: [],
+    wishlistShare: '',
     savedLater: [],
     recent: [],
     drafts: {},

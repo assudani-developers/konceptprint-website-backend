@@ -85,7 +85,7 @@ test('online payments cannot be faked, moved between orders, or taken twice', { 
   const listed = await admin('GET', '/products');
   assert.equal(listed.status, 200, JSON.stringify(listed.body));
   const products = listed.body;
-  const product = products.find((p) => p.active && !p.trackStock && p.tiers?.length && !(p.customFields || []).some((f) => f.required));
+  const product = products.find((p) => p.active && !p.trackStock && p.tiers?.length && !(p.customFields || []).some((f) => f.required && !f.default));
   const orderBody = (extra = {}) => ({
     paymentMethod: 'razorpay', items: [{ productId: product.id, qty: product.tiers[0].min, selections: {}, artwork: { type: 'later' } }],
     address: { name: 'Asha Rao', phone: `98${Math.floor(1e7 + Math.random() * 8e7)}`, email: 'asha@example.com', line1: 'Plot 9', city: 'Pune', state: 'Maharashtra', pincode: '411001' }, ...extra,

@@ -496,15 +496,11 @@ test('Koncept Website Backend E2E, RBAC, Concurrency, Security & Stress Suite', 
     }
   });
 
-  await t.test('7. Security hardening: WA CRM auth, Order IDOR viewToken, Upload magic bytes & Shipping PIN estimator', async () => {
-    // 7a. WA CRM endpoints locked behind Admin RBAC
-    assert.equal((await fetch(`${WEB_BASE}/api/wa/settings`)).status, 401);
-    assert.equal((await fetch(`${WEB_BASE}/api/admin/wa/contacts`)).status, 401);
-    const waAdminRes = await fetch(`${WEB_BASE}/api/admin/wa/settings`, { headers: adminHeader });
-    assert.equal(waAdminRes.status, 200);
-    const waCfg = await waAdminRes.json();
-    assert.equal(waCfg.meta?.hasSecret, false);
-    assert.equal(waAdminRes.headers.get('x-frame-options'), 'DENY');
+  await t.test('7. Security hardening: WhatsApp CRM removed, Order IDOR viewToken, Upload magic bytes & Shipping PIN estimator', async () => {
+    // 7a. The WhatsApp CRM is gone, and admin answers still carry the frame guard
+    assert.equal((await fetch(`${WEB_BASE}/api/wa/settings`)).status, 404);
+    assert.equal((await fetch(`${WEB_BASE}/api/webhook/whatsapp`)).status, 404);
+    assert.equal((await fetch(`${WEB_BASE}/api/admin/me`, { headers: adminHeader })).headers.get('x-frame-options'), 'DENY');
 
     // 7b. Showcases index & create require admin
     assert.equal((await fetch(`${WEB_BASE}/api/showcases`)).status, 401);

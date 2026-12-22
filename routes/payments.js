@@ -13,15 +13,17 @@ import {
   fetchRazorpayPayment,
   captureRazorpayPayment,
 } from '../lib/razorpay.js';
-import { persistMoney, recordPayment, savePayment, withOrderMoney } from '../lib/payments.js';
+import { keepPayment, persistMoney, recordPayment, savePayment, withOrderMoney } from '../lib/payments.js';
+import { sendMail } from '../lib/mailer.js';
 import { settlePendingRefunds } from '../lib/refunds.js';
 import { optionalUser } from '../lib/auth.js';
 import { rateLimit } from '../lib/rateLimit.js';
 import { canAccessOrder, publicOrder, restoreStock } from './orders.js';
-import { orderLink } from '../lib/orderAccess.js';
+import { loginNote, orderLink } from '../lib/orderAccess.js';
 import { round2 } from '../lib/pricing.js';
 import { currentRequestId } from '../lib/infra/observability.js';
 import { nudgeOutboxDispatcher } from '../lib/workers.js';
+import { returnWalletMoney, walletToReturn } from '../lib/wallet.js';
 
 const r = Router();
 
@@ -53,42 +55,53 @@ function amountToCollect(o) {
   return due;
 }
 
-async function enqueueFulfilmentOnPaid(before, after) {
-  if (!after || before?.paymentStatus === 'paid' || after.paymentStatus !== 'paid') return;
+/**
+ * Queues everything that follows an online payment: shipment and emails. `paidStepsDue` stays on the
+ * order until that is safely stored, so a database hiccup only delays it; the sweep tries again.
+ */
+async function enqueueFulfilmentOnPaid(orderId) {
+  const after = findById('orders', orderId);
+  if (!after?.paidStepsDue || after.paymentStatus !== 'paid') return;
   const correlationId = currentRequestId() || '';
   const eventId = after.metaEventId || `kp_purchase_${after.id}`;
   const st = getSettings();
   const list = (after.items || []).map((l) => `• ${l.name}${l.mode === 'blank' ? ' (blank)' : ''} × ${l.qty} — ₹${l.total}`).join('\n');
-  await withTransaction(async (client) => {
-    await writeOutboxEvent(client, { eventType: 'shiprocket_create', aggregateId: after.id, payload: { orderId: after.id }, correlationId });
-    await writeOutboxEvent(client, { eventType: 'meta_capi', aggregateId: after.id, payload: { orderId: after.id, eventName: 'Purchase', eventId }, correlationId });
-    await writeOutboxEvent(client, { eventType: 'wa_order_confirm', aggregateId: after.id, payload: { orderId: after.id, mode: 'confirm' }, correlationId });
-    if (['phonepe', 'razorpay'].includes(after.paymentMethod) && after.address?.email) {
-      await writeOutboxEvent(client, {
-        eventType: 'mail',
-        aggregateId: after.id,
-        payload: {
-          to: after.address.email,
-          subject: `Order ${after.number} confirmed — ${st.storeName || 'Koncept Print'}`,
-          text: `Hi ${after.address.name || 'Customer'},\n\nPayment received and your order is confirmed!\n\n${list}\n\nTotal paid: ₹${after.total}\n\nTrack it here: ${orderLink(after)}`,
-        },
-        correlationId,
-      });
-      if (st.email) {
-        await writeOutboxEvent(client, {
-          eventType: 'mail',
-          aggregateId: after.id,
-          payload: {
-            to: st.email,
-            subject: `New paid order ${after.number} — ₹${after.total} (${String(after.paymentMethod || '').toUpperCase()})`,
-            text: `${after.address.name || ''} (${after.address.phone || ''}, ${after.address.city || ''})\n${list}`,
-          },
-          correlationId,
-        });
+  const store = st.storeName || 'Koncept Print';
+  const name = after.address?.name || 'Customer';
+  const cancelled = ['cancelled', 'returned'].includes(after.status);
+  try {
+    await withTransaction(async (client) => {
+      const add = (eventType, payload) => writeOutboxEvent(client, { eventType, aggregateId: after.id, payload, correlationId });
+      const mail = (to, subject, text) => (to ? add('mail', { to, subject, text }) : null);
+      // One marker per order: if we stopped after this was stored, the next try must not send it all twice.
+      const done = await client.query("SELECT 1 FROM outbox_events WHERE aggregate_id = $1 AND event_type = 'meta_capi' AND payload->>'paidOnline' = 'true' LIMIT 1", [after.id]);
+      if (done.rows.length) return;
+      if (cancelled) {
+        // The money arrived after the order was cancelled: nothing is shipped, and it has to go back.
+        await add('meta_capi', { orderId: '', paidOnline: true });
+        await mail(after.address?.email, `Payment received for cancelled order ${after.number} — ${store}`, `Hi ${name},\n\nWe received ₹${after.amountPaid} for order ${after.number}, but this order was already cancelled. We will refund the money. Please do not pay again.\n\nOrder details: ${orderLink(after)}`);
+        await mail(st.email, `REFUND NEEDED: ${after.number} was paid after it was cancelled`, `${name} (${after.address?.phone || ''}) paid ₹${after.amountPaid} online after order ${after.number} was cancelled. Open the order in the admin panel and refund it.`);
+        return;
       }
-    }
-  }).catch(() => {});
+      await add('shiprocket_create', { orderId: after.id });
+      await add('meta_capi', { orderId: after.id, eventName: 'Purchase', eventId, paidOnline: true });
+      if (['phonepe', 'razorpay', 'wallet'].includes(after.paymentMethod)) {
+        await mail(after.address?.email, `Order ${after.number} confirmed — ${store}`, `Hi ${name},\n\nPayment received and your order is confirmed!\n\n${list}\n\nTotal paid: ₹${after.total}\n\nTrack it here: ${orderLink(after)}${loginNote(after)}`);
+        await mail(st.email, `New paid order ${after.number} — ₹${after.total} (${String(after.paymentMethod || '').toUpperCase()})`, `${after.address?.name || ''} (${after.address?.phone || ''}, ${after.address?.city || ''})\n${list}`);
+      }
+    });
+  } catch (e) {
+    console.error('Could not queue the steps after a payment, will try again:', after.number, e.message);
+    return;
+  }
+  update('orders', after.id, { paidStepsDue: false });
   nudgeOutboxDispatcher().catch(() => {});
+}
+
+/** The paid amount is not what we asked for. A person has to look, so tell the owner straight away. */
+function tellOwnerToReview(order, text) {
+  const to = getSettings().email;
+  if (to) sendMail({ to, subject: `CHECK PAYMENT: order ${order.number}`, text: `${text}\n\nThe order was not marked paid. Open Payments in the admin panel to check it.` });
 }
 
 const OPEN = ['initiated', 'pending'];
@@ -144,6 +157,7 @@ r.post('/phonepe/initiate', optionalUser, rateLimit({ tier: 'pp-init', windowMs:
       // Written first: if the customer pays and our answer is lost, the sweep still finds the payment.
       const row = recordPayment(o, { provider: 'phonepe', method: 'online', amount, status: 'initiated', txnId, note: o.advanceDue && amount === o.advanceDue ? 'COD advance' : '' });
       try {
+        await keepPayment(row);
         const { url } = await createPayment({ order: o, amount, txnId });
         await persistMoney(o.id, row.id);
         return { url, amount };
@@ -201,7 +215,7 @@ async function captured(payment) {
 /** Books one captured Razorpay payment exactly once. Call inside withOrderMoney. */
 async function bookRazorpay(orderId, rzpOrderId, payment, by) {
   if (paidRowFor(payment.id)) return findById('orders', orderId);
-  const before = { ...findById('orders', orderId) };
+  const before = findById('orders', orderId);
   const open = rzpRowsFor(rzpOrderId).find((p) => p.orderId === orderId && OPEN.includes(p.status));
   const amount = round2((Number(payment.amount) || 0) / 100);
   const wrongCurrency = payment.currency && payment.currency !== 'INR';
@@ -210,8 +224,9 @@ async function bookRazorpay(orderId, rzpOrderId, payment, by) {
     ...(wrongCurrency ? { note: `Paid in ${payment.currency}. Check it in Razorpay.` } : {}),
   };
   const row = open || recordPayment(before, { ...patch, provider: 'razorpay', status: 'pending' });
-  const after = await savePayment(row, patch);
-  await enqueueFulfilmentOnPaid(before, after);
+  await savePayment(row, patch);
+  if (wrongCurrency) tellOwnerToReview(before, patch.note);
+  await enqueueFulfilmentOnPaid(orderId);
   return findById('orders', orderId);
 }
 
@@ -275,7 +290,7 @@ r.post('/razorpay/webhook', async (req, res) => {
       } else if (eventName === 'payment.failed' && payEntity?.id) {
         if (col('payments').some((p) => p.txnId === payEntity.id)) return { duplicate: true };
         const row = recordPayment(linkedOrder, {
-          provider: 'razorpay', method: payEntity.method || 'online', amount: round2((Number(payEntity.amount) || 0) / 100), status: 'failed',
+          raw: payEntity, provider: 'razorpay', method: payEntity.method || 'online', amount: round2((Number(payEntity.amount) || 0) / 100), status: 'failed',
           txnId: payEntity.id, ref: rzpOrderId, note: payEntity.error_description || 'Payment failed', by: 'razorpay-webhook',
         });
         await persistMoney(linkedOrder.id, row.id);
@@ -303,17 +318,20 @@ r.post('/razorpay/webhook', async (req, res) => {
   }
 });
 
-/** Asks the gateways about every open attempt. `unsure` means at least one could not be answered. */
+/**
+ * Asks the gateways about every open attempt. `unsure` means at least one could not be answered.
+ * `trying` means money may be on its way; false means the customer left the pay page without paying.
+ */
 async function reconcileInLock(orderId, { recheckTxn = '' } = {}) {
-  const before = { ...findById('orders', orderId) };
   let unsure = false;
+  let trying = false;
   const rows = col('payments').filter((p) => p.orderId === orderId && p.kind === 'payment' && (OPEN.includes(p.status) || (p.status === 'failed' && recheckTxn && p.txnId === recheckTxn)));
 
   if (phonepeConfigured()) {
     for (const p of rows.filter((x) => x.provider === 'phonepe')) {
       try {
         const st = await checkStatus(p.txnId);
-        if (st.state === 'pending') { unsure = true; continue; }
+        if (st.state === 'pending') { unsure = true; trying ||= st.trying; continue; }
         const mismatch = st.state === 'success' && Math.abs(st.amount - p.amount) > 0.01;
         await savePayment(p, {
           status: mismatch ? 'review' : st.state,
@@ -322,8 +340,10 @@ async function reconcileInLock(orderId, { recheckTxn = '' } = {}) {
           raw: st.raw,
           note: mismatch ? `Amount mismatch: PhonePe says ₹${st.amount}` : p.note,
         });
+        if (mismatch) tellOwnerToReview(findById('orders', orderId), `We asked for ₹${p.amount} but PhonePe says ₹${st.amount} was paid (${p.txnId}).`);
       } catch (e) {
         unsure = true;
+        trying = true;
         console.error('PhonePe status check failed', p.txnId, e.message);
       }
     }
@@ -337,10 +357,11 @@ async function reconcileInLock(orderId, { recheckTxn = '' } = {}) {
         for (const x of items.filter((i) => ['captured', 'authorized'].includes(i.status))) {
           const payment = await captured(x);
           if (payment?.status === 'captured') await bookRazorpay(orderId, rzpOrderId, payment, 'razorpay-check');
-          else unsure = true;
+          else { unsure = true; trying = true; }
         }
       } catch (e) {
         unsure = true;
+        trying = true;
         console.error('Razorpay reconciliation failed', p.txnId, e.message);
       }
     }
@@ -348,21 +369,22 @@ async function reconcileInLock(orderId, { recheckTxn = '' } = {}) {
 
   await settlePendingRefunds(orderId);
   const after = await persistMoney(orderId);
-  await enqueueFulfilmentOnPaid(before, after);
-  return { order: after, unsure };
+  await enqueueFulfilmentOnPaid(orderId);
+  return { order: after, unsure, trying };
 }
 
 // Re-checks open PhonePe & Razorpay attempts for an order directly against gateway APIs.
 export async function reconcileOrder(orderId, opts) {
-  if (!findById('orders', orderId)) return null;
-  return (await withOrderMoney(orderId, () => reconcileInLock(orderId, opts))).order;
+  return (await checkOrder(orderId, opts))?.order || null;
 }
+const checkOrder = async (orderId, opts) => (findById('orders', orderId) ? withOrderMoney(orderId, () => reconcileInLock(orderId, opts)) : null);
 
 r.post('/phonepe/verify', optionalUser, rateLimit({ tier: 'pp-verify', windowMs: 60e3, max: 30 }), async (req, res) => {
   const o = findById('orders', String(req.body?.orderId || ''));
   if (!o) return res.status(404).json({ error: 'Order not found' });
   try {
-    res.json({ order: orderReply(req, await reconcileOrder(o.id)) });
+    const { order, trying } = await checkOrder(o.id);
+    res.json({ order: orderReply(req, order), trying });
   } catch (e) { sendFail(res, e); }
 });
 
@@ -404,7 +426,13 @@ export async function sweepUnpaid() {
     const recent = Date.now() - 3 * 864e5;
     const open = col('payments').filter((p) => OPEN.includes(p.status) && ['phonepe', 'razorpay'].includes(p.provider) && (p.kind === 'refund' || new Date(p.createdAt).getTime() > recent)).map((p) => p.orderId);
 
-    for (const id of new Set([...waiting, ...open])) {
+    // Paid orders whose shipment and emails could not be queued the first time.
+    const steps = col('orders').filter((x) => x.paidStepsDue).map((x) => x.id);
+
+    // Cancelled orders whose wallet part has not gone back yet.
+    const wallets = col('orders').filter(walletToReturn).map((x) => x.id);
+
+    for (const id of new Set([...waiting, ...open, ...steps, ...wallets])) {
       if (!findById('orders', id)) continue;
       try {
         await withOrderMoney(id, async () => {
@@ -421,6 +449,7 @@ export async function sweepUnpaid() {
           });
           await upsertRowDirect('orders', updated).catch(() => {});
         });
+        await returnWalletMoney(id);
       } catch (e) {
         console.error('Payment sweep skipped an order:', e.message);
       }
