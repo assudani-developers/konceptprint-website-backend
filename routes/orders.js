@@ -331,6 +331,9 @@ r.post('/quote', optionalUser, rateLimit({ tier: 'quote', windowMs: 60e3, max: 1
     items: req.body.items, user: req.user, email: s(req.body.email).toLowerCase(), couponCode: req.body.couponCode,
     paymentMethod: ['phonepe', 'razorpay'].includes(req.body.paymentMethod) ? req.body.paymentMethod : s(req.body.paymentMethod) === 'wallet' ? 'cod' : req.body.paymentMethod, state: req.body.state,
   };
+  // The checkout page can show totals and payment options while a name or photo is still to be filled in.
+  const missing = req.body.listMissing === true ? [] : null;
+  args.missing = missing;
   const withW = req.body.useWallet === true && req.user ? quoteWithWallet(args, req.user.id) : null;
   const q = withW ? { ...withW.q, wallet: withW.wallet } : buildQuote(args);
   if (q.error) return res.status(400).json({ error: q.error });
@@ -339,7 +342,9 @@ r.post('/quote', optionalUser, rateLimit({ tier: 'quote', windowMs: 60e3, max: 1
     q.payment.cod.enabled = false;
     q.payment.cod.reason = codCheck.reason;
   }
-  res.json({ ...q, lines: q.lines.map(({ productId, mode, qty, unit, total, gstRate }) => ({ productId, mode, qty, unit, total, gstRate })) });
+  // The wallet prices the cart twice, so the same field can be on the list twice.
+  const todo = missing && [...new Map(missing.map((m) => [`${m.line}:${m.field.key}`, m])).values()];
+  res.json({ ...q, ...(todo?.length ? { missing: todo } : {}), lines: q.lines.map(({ productId, mode, qty, unit, total, gstRate }) => ({ productId, mode, qty, unit, total, gstRate })) });
 });
 
 /**

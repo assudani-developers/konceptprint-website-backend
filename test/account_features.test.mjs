@@ -108,6 +108,23 @@ test('Account features', { skip }, async (t) => {
     assert.equal((await call('POST', '/api/auth/login', { email: 'fresh@af.test', password: 'second-pass' })).status, 200);
   });
 
+  await t.test('a cart with a name still missing is priced for checkout but can never be ordered', async () => {
+    const made = (await admin('POST', '/products', { name: 'Named wallet', categoryId: plain.categoryId, active: true, tiers: [{ min: 1, price: 300 }], customFields: [{ key: 'nm', label: 'Name', type: 'text', required: true }, { key: 'charm', label: 'Charm', type: 'select', required: true, options: 'A, B | 20' }] })).body;
+    const id = (made.product || made).id;
+    const items = [{ productId: plain.id, qty: 1, custom: { gift: 'No' } }, { productId: id, qty: 1 }];
+    const quote = (extra, list = items) => call('POST', '/api/orders/quote', { items: list, paymentMethod: 'phonepe', ...extra });
+    assert.equal((await quote({})).status, 400);
+    const q = (await quote({ listMissing: true })).body;
+    assert.deepEqual(q.missing.map((m) => [m.line, m.field.key]), [[1, 'nm'], [1, 'charm']]);
+    assert.ok(q.payment.phonepe); assert.ok(q.totals.total > 0);
+    const full = [items[0], { ...items[1], custom: { nm: 'Asha', charm: 'B' } }];
+    const done = (await quote({ listMissing: true }, full)).body;
+    assert.equal(done.missing, undefined); assert.equal(done.lines[1].unit, 320);
+    const order = (list) => call('POST', '/api/orders', { items: list, address, paymentMethod: 'cod', listMissing: true }, me.token);
+    assert.equal((await order(items)).status, 400);
+    assert.equal((await order(full)).status, 200);
+  });
+
   await t.test('website forms reach the admin as enquiries', async () => {
     assert.equal((await call('POST', '/api/contact', { kind: 'order', name: 'Neha', phone: '9811111122', email: 'neha@af.test', orderNumber: 'kp-123456', message: 'Where is it?' })).status, 200);
     assert.equal((await call('POST', '/api/contact', { kind: 'contact', name: 'Bot', email: 'bot@af.test', message: 'x', website: 'spam' })).status, 200);
